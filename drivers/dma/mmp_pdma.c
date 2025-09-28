@@ -1362,7 +1362,7 @@ static int mmp_pdma_probe(struct platform_device *op)
 	pdev->device.src_addr_widths = widths;
 	pdev->device.dst_addr_widths = widths;
 	pdev->device.directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
-	pdev->device.residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
+	pdev->device.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
 
 	/* Set DMA mask based on controller hardware capabilities */
 	dma_set_mask_and_coherent(pdev->dev,
