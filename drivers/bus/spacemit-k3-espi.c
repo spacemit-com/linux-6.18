@@ -157,8 +157,12 @@ struct spacemit_espi {
 	struct reset_control *resets;
 	bool clocks_enabled;
 	void __iomem *regs;
-	u32 pr_mem_base0;
-	u32 pr_mem_base1;
+	void __iomem *shm_base;
+	resource_size_t shm_phys;
+	resource_size_t shm_size;
+	void __iomem *io_base;
+	resource_size_t io_phys;
+	resource_size_t io_size;
 	u32 op_freq_mhz;
 	u32 watchdog_timeout;
 	u32 io_mode;
@@ -491,8 +495,8 @@ static void spacemit_espi_program_window(struct spacemit_espi *espi)
 		val |= ESPI_MST_STOP_EN;
 	writel(val, espi->regs + ESPI_GLOBAL_CONTROL_0);
 
-	writel(espi->pr_mem_base0, espi->regs + ESPI_PR_BASE_ADDR_MEM0);
-	writel(espi->pr_mem_base1, espi->regs + ESPI_PR_BASE_ADDR_MEM1);
+	writel(lower_32_bits(espi->shm_phys), espi->regs + ESPI_PR_BASE_ADDR_MEM0);
+	writel(lower_32_bits(espi->io_phys), espi->regs + ESPI_PR_BASE_ADDR_MEM1);
 }
 
 static int spacemit_espi_parse_dt(struct platform_device *pdev,
@@ -500,7 +504,6 @@ static int spacemit_espi_parse_dt(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
-	struct resource range;
 	const char *str;
 	u32 value;
 	int ret;
@@ -511,20 +514,28 @@ static int spacemit_espi_parse_dt(struct platform_device *pdev,
 	espi->watchdog_timeout = SPACEMIT_ESPI_DEFAULT_WDT;
 	of_property_read_u32(np, "watchdog-timeout", &espi->watchdog_timeout);
 
-	ret = of_range_to_resource(np, 0, &range);
-	if (!ret)
-		espi->pr_mem_base0 = lower_32_bits(range.start);
+	ret = of_property_read_u32(np, "pr-mem-base-shm", &value);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing eSPI SHM PR base\n");
+	espi->shm_phys = value;
 
-	if (!of_property_read_u32(np, "pr-mem-base0", &value))
-		espi->pr_mem_base0 = value;
+	ret = of_property_read_u32(np, "pr-mem-size-shm", &value);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing eSPI SHM PR size\n");
+	espi->shm_size = value;
 
-	if (!espi->pr_mem_base0)
-		dev_warn(dev, "missing PR memory base, shared window recovery may fail\n");
+	ret = of_property_read_u32(np, "pr-mem-base-io", &value);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing eSPI IO PR base\n");
+	espi->io_phys = value;
 
-	if (!of_property_read_u32(np, "pr-mem-base1", &value))
-		espi->pr_mem_base1 = value;
-	else if (espi->pr_mem_base0)
-		espi->pr_mem_base1 = espi->pr_mem_base0 + SZ_16M;
+	ret = of_property_read_u32(np, "pr-mem-size-io", &value);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing eSPI IO PR size\n");
+	espi->io_size = value;
+
+	if (!espi->shm_size || !espi->io_size)
+		return dev_err_probe(dev, -EINVAL, "invalid eSPI PR window sizes\n");
 
 	if (!of_property_read_string(np, "io-mode", &str)) {
 		if (!strcmp(str, "quad"))
@@ -715,7 +726,9 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	if (IS_ERR(espi->regs))
 		return PTR_ERR(espi->regs);
 
-	spacemit_espi_parse_dt(pdev, espi);
+	ret = spacemit_espi_parse_dt(pdev, espi);
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, espi);
 
 	ret = spacemit_espi_enable_clks(dev, espi);
