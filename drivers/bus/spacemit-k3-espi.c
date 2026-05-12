@@ -1013,6 +1013,89 @@ static __maybe_unused int spacemit_espi_oob_recv_locked(struct spacemit_espi *es
 	return 0;
 }
 
+static __maybe_unused int spacemit_espi_flash_put_completion_locked(struct spacemit_espi *espi,
+						    bool success, u8 code,
+						    u8 tag, const u8 *buf,
+						    u16 len)
+{
+	u8 cycle;
+	int ret;
+
+	if (len > ESPI_FLASH_MAX_SIZE || tag > 0xf)
+		return -EINVAL;
+	if (!success && len)
+		return -EINVAL;
+
+	ret = spacemit_espi_wait_tx_idle(espi);
+	if (ret)
+		return ret;
+
+	code &= 0x3;
+	if (!success)
+		cycle = ESPI_CYCLE_UNSUCCESS(code);
+	else if (len)
+		cycle = ESPI_CYCLE_SUCCESS_DATA(code);
+	else
+		cycle = ESPI_CYCLE_SUCCESS;
+
+	spacemit_espi_write_hdr(espi, 0, cycle);
+	spacemit_espi_write_hdr(espi, 1, FIELD_PREP(ESPI_TAG_MASK, tag) |
+				((len >> 8) & ESPI_LEN_HIGH_MASK));
+	spacemit_espi_write_hdr(espi, 2, len);
+	spacemit_espi_write_fifo(espi, buf, len);
+
+	spacemit_espi_trigger_cmd(espi, ESPI_DNCMD_PUT_FLASH_C);
+	return spacemit_espi_poll_status(espi, ESPI_DNCMD_INT);
+}
+
+static __maybe_unused int spacemit_espi_flash_recv_locked(struct spacemit_espi *espi)
+{
+	u32 up_hdr = readl(espi->regs + ESPI_UP_RXHDR);
+	u32 int_sts = readl(espi->regs + ESPI_SLAVE0_INT_STS);
+	u16 len;
+	u16 payload_len = 0;
+	u8 cycle;
+	int i;
+
+	if (!(up_hdr & ESPI_UP_CMD_STATUS))
+		return -ENODATA;
+
+	if (FIELD_GET(ESPI_UPCMD_TYPE_MASK, up_hdr) != ESPI_UPCMD_FLASH_CHANNEL)
+		return -EBUSY;
+
+	for (i = 0; i < ESPI_FLASH_ACCESS_REQUEST_HDR_LEN; i++)
+		espi->flash_rx_hdr[i] = spacemit_espi_read_rxhdr(espi, i);
+
+	cycle = espi->flash_rx_hdr[0];
+	len = spacemit_espi_hdr_len(espi->flash_rx_hdr);
+	if (len > ESPI_FLASH_MAX_SIZE) {
+		spacemit_espi_clear_up_cmd_status(espi);
+		writel(ESPI_FLASH_REQ_INT, espi->regs + ESPI_SLAVE0_INT_STS);
+		return -EMSGSIZE;
+	}
+
+	if (cycle != ESPI_CYCLE_FLASH_READ &&
+	    cycle != ESPI_CYCLE_FLASH_WRITE &&
+	    cycle != ESPI_CYCLE_FLASH_ERASE) {
+		spacemit_espi_clear_up_cmd_status(espi);
+		writel(ESPI_FLASH_REQ_INT, espi->regs + ESPI_SLAVE0_INT_STS);
+		return -EPROTO;
+	}
+
+	if (cycle == ESPI_CYCLE_FLASH_WRITE)
+		payload_len = len;
+
+	spacemit_espi_read_fifo(espi, espi->flash_rx, payload_len);
+	espi->flash_rx_len = len;
+	espi->flash_rx_valid = true;
+
+	spacemit_espi_clear_up_cmd_status(espi);
+	if (int_sts & ESPI_FLASH_REQ_INT)
+		writel(ESPI_FLASH_REQ_INT, espi->regs + ESPI_SLAVE0_INT_STS);
+
+	return 0;
+}
+
 /* Forward declarations: VW runtime helpers used by the IRQ handler and
  * controller init path below, defined in the Virtual Wire core section. */
 static const char *spacemit_espi_vw_asserted_str(bool level, bool active_low);
@@ -1625,6 +1708,8 @@ static int spacemit_espi_init_locked(struct spacemit_espi *espi)
 	espi->slave_ready = false;
 	espi->oob_rx_valid = false;
 	espi->oob_rx_len = 0;
+	espi->flash_rx_valid = false;
+	espi->flash_rx_len = 0;
 
 	ret = spacemit_espi_enable_clks(espi->dev, espi);
 	if (ret)
