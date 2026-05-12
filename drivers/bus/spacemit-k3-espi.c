@@ -10,21 +10,34 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/ctype.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/spacemit-k3-espi.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/wordpart.h>
+#include <linux/workqueue.h>
 
 #define ESPI_DN_TXHDR			0x00
 #define ESPI_DN_TXDATA_PORT		0x0c
+#define ESPI_UP_RXHDR			0x10
+#define ESPI_UP_RXDATA_PORT		0x18
 #define ESPI_MASTER_CAP			0x2c
 #define ESPI_GLOBAL_CONTROL_0		0x30
 #define ESPI_GLOBAL_CONTROL_1		0x34
@@ -33,6 +46,15 @@
 #define ESPI_SLAVE0_CONFIG		0x68
 #define ESPI_SLAVE0_INT_EN		0x6c
 #define ESPI_SLAVE0_INT_STS		0x70
+#define ESPI_SLAVE0_RXVW_STS		0x98
+#define ESPI_SLAVE0_RXVW		0x9c
+#define ESPI_SLAVE0_RXVW_DATA		0xa0
+#define ESPI_SLAVE0_RXVW_INDEX		0xa4
+#define ESPI_SLAVE0_VW_CTL		0xa8
+#define ESPI_SLAVE0_VW_POLARITY	0xac
+#define ESPI_SLAVE0_M2S_STS		0xb0
+#define ESPI_SLAVE0_M2S_MASK		0xb4
+#define ESPI_SLAVE0_S2M_MASK		0xb8
 
 #define ESPI_DNCMD_TYPE_MASK		GENMASK(2, 0)
 #define ESPI_DNCMD_EN			BIT(3)
@@ -41,6 +63,14 @@
 #define ESPI_DNCMD_SET_CONFIGURATION	0x00
 #define ESPI_DNCMD_GET_CONFIGURATION	0x01
 #define ESPI_DNCMD_IN_BAND_RESET	0x02
+#define ESPI_DNCMD_PUT_VW		0x05
+#define ESPI_DNCMD_PUT_OOB		0x06
+#define ESPI_DNCMD_PUT_FLASH_C		0x07
+
+#define ESPI_UPCMD_TYPE_MASK		GENMASK(2, 0)
+#define ESPI_UPCMD_FLASH_CHANNEL	0x00
+#define ESPI_UPCMD_OOB_CHANNEL		0x01
+#define ESPI_UP_CMD_STATUS		BIT(3)
 
 #define ESPI_FLASH_REQ_INT		BIT(31)
 #define ESPI_RXOOB_INT			BIT(30)
@@ -50,6 +80,10 @@
 #define ESPI_RXVW_GRP2_INT		BIT(26)
 #define ESPI_RXVW_GRP1_INT		BIT(25)
 #define ESPI_RXVW_GRP0_INT		BIT(24)
+#define ESPI_RXVW_GRP_INT_MASK		(ESPI_RXVW_GRP3_INT | \
+					 ESPI_RXVW_GRP2_INT | \
+					 ESPI_RXVW_GRP1_INT | \
+					 ESPI_RXVW_GRP0_INT)
 #define ESPI_PROTOCOL_ERR_INT		BIT(15)
 #define ESPI_RXFLASH_OFLOW_INT		BIT(14)
 #define ESPI_RXMSG_OFLOW_INT		BIT(13)
@@ -92,6 +126,8 @@
 #define ESPI_ALL_INT			(ESPI_CALLBACK_INT | \
 					 ESPI_PROTOCOL_INT | \
 					 ESPI_RESPONSE_INT)
+#define ESPI_VW_RX_INT			(ESPI_RXMSG_INT | \
+					 ESPI_RXVW_GRP_INT_MASK)
 
 #define ESPI_MST_STOP_EN		BIT(3)
 #define ESPI_CONTROL_WATCHDOG_EN	BIT(0)
@@ -114,6 +150,57 @@
 #define ESPI_SLAVE_VWIRE_CFG		0x20
 #define ESPI_SLAVE_OOB_CFG		0x30
 #define ESPI_SLAVE_FLASH_CFG		0x40
+
+#define ESPI_RXVW_SYS_EVT_STS		BIT(29)
+#define ESPI_RXVW_IRQ_STS_MASK		GENMASK(23, 0)
+
+#define ESPI_VW_CTL_IRQ_MASK(n)	BIT((n) + 8)
+
+#define ESPI_M2S_SYS_STS		BIT(31)
+
+#define ESPI_VWIRE_SYSTEM_VALID(n)	BIT((n) + 4)
+#define ESPI_VWIRE_SYSTEM_LEVEL(n)	BIT(n)
+#define ESPI_VWIRE_GPIO_VALID(n)	BIT((n) + 4)
+#define ESPI_VWIRE_GPIO_LEVEL(n)	BIT(n)
+#define ESPI_VWIRE_IRQ_LEVEL_HIGH	BIT(7)
+#define ESPI_VWIRE_IRQ_LINE_MASK	GENMASK(6, 0)
+
+#define ESPI_VWIRE_SYS_GROUP_MIN	2
+#define ESPI_VWIRE_SYS_GROUP_MAX	0x7f
+#define ESPI_VWIRE_GPIO_GROUP_MIN	128
+#define ESPI_VWIRE_GPIO_GROUP_MAX	131
+#define ESPI_VWIRE_IRQ_COUNT		24
+#define ESPI_VWIRE_RX_GROUP_COUNT	4
+#define ESPI_VWIRE_GPIO_PER_GROUP	4
+
+#define ESPI_OOB_MESSAGE_HDR_LEN		3
+#define ESPI_OOB_MESSAGE_FULL_HDR_LEN		6
+#define ESPI_OOB_MAX_SIZE			128
+#define ESPI_OOB_PING_DEFAULT_TIMEOUT_US	50000
+#define ESPI_OOB_PING_DEFAULT_SEED		0xa0
+#define ESPI_FLASH_ACCESS_REQUEST_HDR_LEN	7
+#define ESPI_FLASH_ACCESS_COMPLETION_HDR_LEN	3
+#define ESPI_FLASH_MAX_SIZE			128
+#define ESPI_FLASH_AUTO_DEFAULT_TIMEOUT_US	50000
+#define ESPI_FLASH_AUTO_FIRST_TIMEOUT_US	5000000
+#define ESPI_VW_BATCH_DEFAULT_HOLD_US		50000
+#define ESPI_VW_BATCH_SETTLE_US			20000
+#define ESPI_VW_BATCH_BASELINE_SETTLE_US	250000
+#define ESPI_S2M_SYS_POLL_WINDOW_MS		5000
+#define ESPI_S2M_SYS_POLL_INTERVAL_US		1000
+#define ESPI_S2M_SYS_EVENT_MASK		GENMASK(27, 0)
+#define ESPI_S2M_SYS_PCH_TO_EC0_INDEX		0x45
+#define ESPI_S2M_SYS_PCH_TO_EC1_INDEX		0x46
+
+#define ESPI_TAG_MASK			GENMASK(7, 4)
+#define ESPI_LEN_HIGH_MASK		GENMASK(3, 0)
+#define ESPI_CYCLE_SUCCESS		0x06
+#define ESPI_CYCLE_SUCCESS_DATA(p)	(0x09 | ((p) << 1))
+#define ESPI_CYCLE_UNSUCCESS(p)		(0x08 | ((p) << 1))
+#define ESPI_CYCLE_OOB			0x21
+#define ESPI_CYCLE_FLASH_READ		0x00
+#define ESPI_CYCLE_FLASH_WRITE		0x01
+#define ESPI_CYCLE_FLASH_ERASE		0x02
 
 #define ESPI_GEN_CRC_ENABLE		BIT(31)
 #define ESPI_GEN_ALERT_MODE_PIN		BIT(28)
@@ -148,6 +235,42 @@
 
 #define SPACEMIT_ESPI_DEFAULT_FREQ_MHZ	20
 #define SPACEMIT_ESPI_DEFAULT_WDT	0xffff
+#define SPACEMIT_ESPI_IO_ACPI_DATA_PORT_DEFAULT	0x62
+#define SPACEMIT_ESPI_IO_ACPI_CMD_PORT_DEFAULT	0x66
+#define SPACEMIT_ESPI_IO_KBC_DATA_PORT_DEFAULT	0x60
+#define SPACEMIT_ESPI_IO_KBC_CMD_PORT_DEFAULT	0x64
+#define SPACEMIT_ESPI_IO_DP80_PORT_BASE		0x80
+#define SPACEMIT_ESPI_IO_HOST2EC_PORT_BASE	0x200
+#define SPACEMIT_ESPI_IO_ACPI_TIMEOUT_US	100000
+#define SPACEMIT_ESPI_IO_READ_MAX_COUNT		256
+
+#define SPACEMIT_ESPI_ACPI_STS_OBF		BIT(0)
+#define SPACEMIT_ESPI_ACPI_STS_IBF		BIT(1)
+#define SPACEMIT_ESPI_ACPI_STS_OBE		BIT(2)
+#define SPACEMIT_ESPI_ACPI_STS_CMD		BIT(3)
+#define SPACEMIT_ESPI_ACPI_STS_BURST		BIT(4)
+#define SPACEMIT_ESPI_ACPI_STS_SCI_EVT		BIT(5)
+#define SPACEMIT_ESPI_ACPI_STS_SMI_EVT		BIT(6)
+
+#define SPACEMIT_ESPI_KBC_STS_OBF		BIT(0)
+#define SPACEMIT_ESPI_KBC_STS_IBF		BIT(1)
+#define SPACEMIT_ESPI_KBC_STS_OBE		BIT(2)
+#define SPACEMIT_ESPI_KBC_STS_CMD		BIT(3)
+
+#define SPACEMIT_ESPI_ACPI_CMD_READ		0x80
+#define SPACEMIT_ESPI_ACPI_CMD_WRITE		0x81
+#define SPACEMIT_ESPI_ACPI_CMD_BURST_ENABLE	0x82
+#define SPACEMIT_ESPI_ACPI_CMD_BURST_DISABLE	0x83
+#define SPACEMIT_ESPI_ACPI_CMD_QUERY_EVENT	0x84
+
+enum spacemit_espi_vw_view {
+	SPACEMIT_ESPI_VW_VIEW_ALL,
+	SPACEMIT_ESPI_VW_VIEW_REGS,
+	SPACEMIT_ESPI_VW_VIEW_IRQ,
+	SPACEMIT_ESPI_VW_VIEW_SYS,
+	SPACEMIT_ESPI_VW_VIEW_GPIO,
+	SPACEMIT_ESPI_VW_VIEW_RAW_RX_VW,
+};
 
 struct spacemit_espi {
 	struct device *dev;
@@ -163,6 +286,12 @@ struct spacemit_espi {
 	void __iomem *io_base;
 	resource_size_t io_phys;
 	resource_size_t io_size;
+	int irq;
+	int vw_irq;
+	u16 io_acpi_data_port;
+	u16 io_acpi_cmd_port;
+	u16 io_kbc_data_port;
+	u16 io_kbc_cmd_port;
 	u32 op_freq_mhz;
 	u32 watchdog_timeout;
 	u32 io_mode;
@@ -176,8 +305,149 @@ struct spacemit_espi {
 	bool auto_gating;
 	bool initialized;
 	bool slave_ready;
+	u32 m2s_sys_shadow;
+	u8 m2s_sys_level[ESPI_VWIRE_SYS_GROUP_MAX + 1];
+	u8 m2s_sys_valid[ESPI_VWIRE_SYS_GROUP_MAX + 1];
+	u32 s2m_sys_shadow;
+	bool s2m_sys_shadow_valid;
+	u8 s2m_sys_group_level[ESPI_VWIRE_SYS_GROUP_MAX + 1];
+	u8 s2m_sys_group_valid[ESPI_VWIRE_SYS_GROUP_MAX + 1];
+	spinlock_t s2m_sys_lock;
+	struct delayed_work s2m_sys_poll_work;
+	unsigned long s2m_sys_poll_until;
+	u16 m2s_gpio_level_shadow;
+	u16 m2s_gpio_valid_shadow;
+	enum spacemit_espi_vw_view vw_status_view;
+	u8 oob_rx_hdr[ESPI_OOB_MESSAGE_FULL_HDR_LEN];
+	u8 oob_rx[ESPI_OOB_MAX_SIZE];
+	u16 oob_rx_len;
+	bool oob_rx_valid;
+	u8 flash_rx_hdr[ESPI_FLASH_ACCESS_REQUEST_HDR_LEN];
+	u8 flash_rx[ESPI_FLASH_MAX_SIZE];
+	u16 flash_rx_len;
+	bool flash_rx_valid;
+	struct dentry *debugfs_dir;
 	struct mutex lock;
 };
+
+struct spacemit_espi_vw_event {
+	const char *name;
+	u8 group;
+	u8 wire;
+	u32 reg_bit;
+	bool active_low;
+	bool has_hw_status;
+};
+
+struct spacemit_espi_vw_snapshot {
+	u32 int_sts;
+	u32 rxvw_sts;
+	u32 rxvw;
+	u32 rxvw_data;
+	u32 rxvw_index;
+	u32 vw_ctl;
+	u32 vw_polarity;
+	u32 m2s_sts;
+	u32 m2s_mask;
+	u32 s2m_mask;
+};
+
+struct spacemit_espi_named_bit {
+	const char *name;
+	u32 bit;
+};
+
+static const struct spacemit_espi_named_bit spacemit_espi_int_bits[] = {
+	{ "FLASH_REQ", ESPI_FLASH_REQ_INT },
+	{ "RXOOB", ESPI_RXOOB_INT },
+	{ "RXMSG", ESPI_RXMSG_INT },
+	{ "DNCMD_DONE", ESPI_DNCMD_INT },
+	{ "RXVW_GRP3", ESPI_RXVW_GRP3_INT },
+	{ "RXVW_GRP2", ESPI_RXVW_GRP2_INT },
+	{ "RXVW_GRP1", ESPI_RXVW_GRP1_INT },
+	{ "RXVW_GRP0", ESPI_RXVW_GRP0_INT },
+	{ "PROTOCOL_ERR", ESPI_PROTOCOL_ERR_INT },
+	{ "RXFLASH_OFLOW", ESPI_RXFLASH_OFLOW_INT },
+	{ "RXMSG_OFLOW", ESPI_RXMSG_OFLOW_INT },
+	{ "RXOOB_OFLOW", ESPI_RXOOB_OFLOW_INT },
+	{ "ILLEGAL_LEN", ESPI_ILLEGAL_LEN_INT },
+	{ "ILLEGAL_TAG", ESPI_ILLEGAL_TAG_INT },
+	{ "UNSUCCESSFUL_CPL", ESPI_UNSUCSS_CPL_INT },
+	{ "INVALID_CT_RSP", ESPI_INVALID_CT_RSP_INT },
+	{ "UNKNOWN_RSP", ESPI_UNKNOWN_RSP_INT },
+	{ "NON_FATAL", ESPI_NON_FATAL_INT },
+	{ "FATAL", ESPI_FATAL_ERR_INT },
+	{ "NO_RSP", ESPI_NO_RSP_INT },
+	{ "CRC_ERR", ESPI_CRC_ERR_INT },
+	{ "WAIT_TIMEOUT", ESPI_WAIT_TIMEOUT_INT },
+	{ "BUS_ERR", ESPI_BUS_ERR_INT },
+};
+
+static const struct spacemit_espi_vw_event spacemit_espi_m2s_sys_events[] = {
+	{ "SLP_S3", 2, 0, BIT(0), true, true },
+	{ "SLP_S4", 2, 1, BIT(1), true, true },
+	{ "SLP_S5", 2, 2, BIT(2), true, true },
+	{ "SUS_STAT", 3, 0, BIT(3), true, true },
+	{ "PLTRST", 3, 1, BIT(4), true, true },
+	{ "OOB_RST_WARN", 3, 2, 0, false, false },
+	{ "HOST_RST_WARN", 7, 0, 0, false, false },
+	{ "SMIOUT", 7, 1, BIT(5), true, true },
+	{ "NMIOUT", 7, 2, BIT(6), true, true },
+	{ "SUS_WARN", 0x41, 0, 0, false, false },
+	{ "SUS_PWRDN_ACK", 0x41, 1, 0, false, false },
+	{ "SLP_A", 0x41, 3, 0, false, false },
+	{ "SLP_LAN", 0x42, 0, 0, false, false },
+	{ "SLP_WLAN", 0x42, 1, 0, false, false },
+	{ "PCH_TO_EC_0", 0x43, 0, 0, false, false },
+	{ "PCH_TO_EC_1", 0x43, 1, 0, false, false },
+	{ "PCH_TO_EC_2", 0x43, 2, 0, false, false },
+	{ "PCH_TO_EC_3", 0x43, 3, 0, false, false },
+	{ "PCH_TO_EC_4", 0x44, 0, 0, false, false },
+	{ "PCH_TO_EC_5", 0x44, 1, 0, false, false },
+	{ "PCH_TO_EC_6", 0x44, 2, 0, false, false },
+	{ "PCH_TO_EC_7", 0x44, 3, 0, false, false },
+	{ "HOST_C10", 0x47, 0, 0, false, false },
+};
+
+static const struct spacemit_espi_vw_event spacemit_espi_s2m_sys_events[] = {
+	{ "SUS_ACK", 0x40, 0, BIT(0), true, true },
+	{ "DNX_ACK", 0x40, 1, BIT(1), false, true },
+	{ "OOB_RST_ACK", 4, 0, BIT(8), false, true },
+	{ "WAKE", 4, 2, BIT(10), true, true },
+	{ "PME", 4, 3, BIT(11), true, true },
+	{ "SLV_BOOT_LOAD_DONE", 5, 0, BIT(12), false, true },
+	{ "ERROR_FATAL", 5, 1, BIT(13), false, true },
+	{ "ERROR_NONFATAL", 5, 2, BIT(14), false, true },
+	{ "SLV_BOOT_LOAD_STATUS", 5, 3, BIT(15), false, true },
+	{ "SCI", 6, 0, BIT(16), true, true },
+	{ "SMI", 6, 1, BIT(17), true, true },
+	{ "RCIN", 6, 2, BIT(18), true, true },
+	{ "HOST_RST_ACK", 6, 3, BIT(19), false, true },
+	{ "PCH_TO_EC_0", 0x45, 0, BIT(20), false, true },
+	{ "PCH_TO_EC_1", 0x45, 1, BIT(21), false, true },
+	{ "PCH_TO_EC_2", 0x45, 2, BIT(22), false, true },
+	{ "PCH_TO_EC_3", 0x45, 3, BIT(23), false, true },
+	{ "PCH_TO_EC_4", 0x46, 0, BIT(24), false, true },
+	{ "PCH_TO_EC_5", 0x46, 1, BIT(25), false, true },
+	{ "PCH_TO_EC_6", 0x46, 2, BIT(26), false, true },
+	{ "PCH_TO_EC_7", 0x46, 3, BIT(27), false, true },
+};
+
+static const char * const spacemit_espi_m2s_gpio_names[] = {
+	"GPIO0", "GPIO1", "GPIO2", "GPIO3",
+	"GPIO4", "GPIO5", "GPIO6", "GPIO7",
+	"GPIO8", "GPIO9", "GPIO10", "GPIO11",
+	"GPIO12", "GPIO13", "GPIO14", "GPIO15",
+};
+
+static const char * const spacemit_espi_s2m_gpio_names[] = {
+	"GPIO0", "GPIO1", "GPIO2", "GPIO3",
+	"GPIO4", "GPIO5", "GPIO6", "GPIO7",
+	"GPIO8", "GPIO9", "GPIO10", "GPIO11",
+	"GPIO12", "GPIO13", "GPIO14", "GPIO15",
+};
+
+static int spacemit_espi_init_locked(struct spacemit_espi *espi);
 
 static bool spacemit_espi_property_enabled(struct device_node *np,
 					   const char *name, bool default_value)
@@ -217,6 +487,72 @@ static u8 spacemit_espi_read_hdr(struct spacemit_espi *espi, unsigned int index)
 	u32 shift = spacemit_espi_txhdr_shift(index);
 
 	return (readl(espi->regs + reg) >> shift) & 0xff;
+}
+
+static u32 spacemit_espi_rxhdr_reg(unsigned int index)
+{
+	return ESPI_UP_RXHDR + ((index + 1) & ~0x3);
+}
+
+static u8 spacemit_espi_read_rxhdr(struct spacemit_espi *espi,
+				   unsigned int index)
+{
+	u32 reg = spacemit_espi_rxhdr_reg(index);
+	u32 shift = spacemit_espi_txhdr_shift(index);
+
+	return (readl(espi->regs + reg) >> shift) & 0xff;
+}
+
+static u16 spacemit_espi_hdr_len(const u8 *hdr)
+{
+	return ((u16)(hdr[1] & ESPI_LEN_HIGH_MASK) << 8) | hdr[2];
+}
+
+static __maybe_unused u8 spacemit_espi_hdr_tag(const u8 *hdr)
+{
+	return FIELD_GET(ESPI_TAG_MASK, hdr[1]);
+}
+
+static void spacemit_espi_write_fifo(struct spacemit_espi *espi,
+				     const u8 *buf, u16 len)
+{
+	u16 i;
+
+	for (i = 0; i < len; i += 4) {
+		u32 data = buf[i];
+
+		if (i + 1 < len)
+			data |= (u32)buf[i + 1] << 8;
+		if (i + 2 < len)
+			data |= (u32)buf[i + 2] << 16;
+		if (i + 3 < len)
+			data |= (u32)buf[i + 3] << 24;
+
+		writel(data, espi->regs + ESPI_DN_TXDATA_PORT);
+	}
+}
+
+static void spacemit_espi_read_fifo(struct spacemit_espi *espi, u8 *buf, u16 len)
+{
+	u16 i;
+
+	for (i = 0; i < len; i += 4) {
+		u32 data = readl(espi->regs + ESPI_UP_RXDATA_PORT);
+
+		buf[i] = data & 0xff;
+		if (i + 1 < len)
+			buf[i + 1] = (data >> 8) & 0xff;
+		if (i + 2 < len)
+			buf[i + 2] = (data >> 16) & 0xff;
+		if (i + 3 < len)
+			buf[i + 3] = (data >> 24) & 0xff;
+	}
+}
+
+static void spacemit_espi_clear_up_cmd_status(struct spacemit_espi *espi)
+{
+	if (readl(espi->regs + ESPI_UP_RXHDR) & ESPI_UP_CMD_STATUS)
+		writel(ESPI_UP_CMD_STATUS, espi->regs + ESPI_UP_RXHDR);
 }
 
 static void spacemit_espi_trigger_cmd(struct spacemit_espi *espi, u32 cmd_type)
@@ -307,9 +643,303 @@ static int spacemit_espi_cmd_set_config(struct spacemit_espi *espi, u16 addr, u3
 	return spacemit_espi_poll_status(espi, ESPI_DNCMD_INT);
 }
 
+/* Forward declarations: VW runtime helpers used by the IRQ handler and
+ * controller init path below, defined in the Virtual Wire core section. */
+static const char *spacemit_espi_vw_asserted_str(bool level, bool active_low);
+static const struct spacemit_espi_vw_event * spacemit_espi_vw_find_s2m_sys_event_by_wire(u8 index, u8 wire);
+static const char *spacemit_espi_vw_level_str(bool high);
+static void spacemit_espi_vw_map_s2m_sys_pch(struct spacemit_espi *espi);
+static bool spacemit_espi_vw_s2m_sys_uses_group_data(u8 index);
+static void spacemit_espi_vw_seed_s2m_sys_shadow(struct spacemit_espi *espi);
+static void spacemit_espi_vw_stop_s2m_sys_poll(struct spacemit_espi *espi);
+
+static void spacemit_espi_irq_log_errors(struct spacemit_espi *espi, u32 status)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(spacemit_espi_int_bits); i++) {
+		u32 bit = spacemit_espi_int_bits[i].bit;
+
+		if (!(status & bit) ||
+		    !(bit & (ESPI_PROTOCOL_INT | ESPI_RESPONSE_INT)))
+			continue;
+
+		dev_err(espi->dev,
+			"[eSPI][Host][INTR][ERR] %s INT_STS=0x%08x\n",
+			spacemit_espi_int_bits[i].name, status);
+	}
+}
+
+static bool spacemit_espi_vw_log_s2m_sys_changes(struct spacemit_espi *espi,
+						  u32 rxvw, const char *source,
+						  int linux_irq)
+{
+	u32 s2m_mask = readl(espi->regs + ESPI_SLAVE0_S2M_MASK);
+	bool logged = false;
+	unsigned long flags;
+	u32 changed;
+	int i;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	changed = espi->s2m_sys_shadow_valid ?
+		  (rxvw ^ espi->s2m_sys_shadow) :
+		  ESPI_S2M_SYS_EVENT_MASK;
+	espi->s2m_sys_shadow = rxvw;
+	espi->s2m_sys_shadow_valid = true;
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+
+	changed &= ESPI_S2M_SYS_EVENT_MASK;
+
+	for (i = 0; i < ARRAY_SIZE(spacemit_espi_s2m_sys_events); i++) {
+		const struct spacemit_espi_vw_event *event =
+			&spacemit_espi_s2m_sys_events[i];
+		bool level = !!(rxvw & event->reg_bit);
+
+		if (spacemit_espi_vw_s2m_sys_uses_group_data(event->group))
+			continue;
+
+		if (!(changed & event->reg_bit))
+			continue;
+
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][VW][SYS][%s] name=%s index=0x%02x wire=%u level=%s asserted=%s mask=%d linux_irq=%d\n",
+			 source, event->name, event->group, event->wire,
+			 spacemit_espi_vw_level_str(level),
+			 spacemit_espi_vw_asserted_str(level,
+						      event->active_low),
+			 !!(s2m_mask & event->reg_bit), linux_irq);
+		logged = true;
+	}
+
+	return logged;
+}
+
+static bool spacemit_espi_vw_log_s2m_sys_group(struct spacemit_espi *espi,
+					       u8 rx_group, u8 index, u8 data,
+					       const char *source, int linux_irq)
+{
+	u32 s2m_mask = readl(espi->regs + ESPI_SLAVE0_S2M_MASK);
+	bool logged = false;
+	unsigned long flags;
+	u8 level_bits = data & GENMASK(3, 0);
+	u8 valid_bits = (data >> 4) & GENMASK(3, 0);
+	u8 changed;
+	int wire;
+
+	if (!spacemit_espi_vw_s2m_sys_uses_group_data(index))
+		return false;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	changed = (level_bits ^ espi->s2m_sys_group_level[index]) |
+		  (valid_bits & ~espi->s2m_sys_group_valid[index]);
+	espi->s2m_sys_group_level[index] = level_bits;
+	espi->s2m_sys_group_valid[index] |= valid_bits;
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+
+	for (wire = 0; wire < ESPI_VWIRE_GPIO_PER_GROUP; wire++) {
+		const struct spacemit_espi_vw_event *event;
+		bool level;
+
+		if (!(data & ESPI_VWIRE_SYSTEM_VALID(wire)) ||
+		    !(changed & ESPI_VWIRE_SYSTEM_LEVEL(wire)))
+			continue;
+
+		event = spacemit_espi_vw_find_s2m_sys_event_by_wire(index,
+								    wire);
+		if (!event)
+			continue;
+
+		level = !!(data & ESPI_VWIRE_SYSTEM_LEVEL(wire));
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][VW][SYS][%s] name=%s index=0x%02x wire=%u level=%s asserted=%s mask=%d rx_group=%u linux_irq=%d\n",
+			 source, event->name, event->group, event->wire,
+			 spacemit_espi_vw_level_str(level),
+			 spacemit_espi_vw_asserted_str(level,
+						      event->active_low),
+			 !!(s2m_mask & event->reg_bit), rx_group, linux_irq);
+		logged = true;
+	}
+
+	return logged;
+}
+
+static void spacemit_espi_vw_poll_s2m_sys_groups(struct spacemit_espi *espi,
+						 const char *source,
+						 int linux_irq)
+{
+	u32 rxvw_data = readl(espi->regs + ESPI_SLAVE0_RXVW_DATA);
+	u32 rxvw_index = readl(espi->regs + ESPI_SLAVE0_RXVW_INDEX);
+	u32 vw_ctl = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	int group;
+
+	for (group = 0; group < ESPI_VWIRE_RX_GROUP_COUNT; group++) {
+		u8 index;
+		u8 data;
+
+		if (!(vw_ctl & BIT(group)))
+			continue;
+
+		index = (rxvw_index >> (group * 8)) & 0xff;
+		if (!spacemit_espi_vw_s2m_sys_uses_group_data(index))
+			continue;
+
+		data = (rxvw_data >> (group * 8)) & 0xff;
+		spacemit_espi_vw_log_s2m_sys_group(espi, group, index, data,
+						   source, linux_irq);
+	}
+}
+
+static void spacemit_espi_vw_arm_s2m_sys_poll(struct spacemit_espi *espi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	espi->s2m_sys_poll_until =
+		jiffies + msecs_to_jiffies(ESPI_S2M_SYS_POLL_WINDOW_MS);
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+
+	mod_delayed_work(system_wq, &espi->s2m_sys_poll_work, 0);
+}
+
+static void spacemit_espi_s2m_sys_poll_work(struct work_struct *work)
+{
+	struct spacemit_espi *espi =
+		container_of(to_delayed_work(work), struct spacemit_espi,
+			     s2m_sys_poll_work);
+	unsigned long flags;
+	bool again;
+	u32 rxvw;
+
+	rxvw = readl(espi->regs + ESPI_SLAVE0_RXVW);
+	spacemit_espi_vw_log_s2m_sys_changes(espi, rxvw, "poll", -1);
+	spacemit_espi_vw_poll_s2m_sys_groups(espi, "poll", -1);
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	again = espi->s2m_sys_poll_until &&
+		time_before(jiffies, espi->s2m_sys_poll_until);
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+
+	if (again)
+		queue_delayed_work(system_wq, &espi->s2m_sys_poll_work,
+				   usecs_to_jiffies(ESPI_S2M_SYS_POLL_INTERVAL_US));
+}
+
+static u32 spacemit_espi_irq_log_vw(struct spacemit_espi *espi,
+				    int linux_irq, u32 int_sts)
+{
+	u32 rxvw_sts = readl(espi->regs + ESPI_SLAVE0_RXVW_STS);
+	u32 rxvw = readl(espi->regs + ESPI_SLAVE0_RXVW);
+	u32 rxvw_data = readl(espi->regs + ESPI_SLAVE0_RXVW_DATA);
+	u32 rxvw_index = readl(espi->regs + ESPI_SLAVE0_RXVW_INDEX);
+	u32 vw_ctl = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	u32 vw_polarity = readl(espi->regs + ESPI_SLAVE0_VW_POLARITY);
+	u32 int_ack = int_sts & ESPI_VW_RX_INT;
+	int i, group, wire;
+
+	if (rxvw_sts)
+		writel(rxvw_sts, espi->regs + ESPI_SLAVE0_RXVW_STS);
+	if (int_ack)
+		writel(int_ack, espi->regs + ESPI_SLAVE0_INT_STS);
+
+	if (rxvw_sts & ESPI_RXVW_SYS_EVT_STS) {
+		spacemit_espi_vw_log_s2m_sys_changes(espi, rxvw, "irq",
+						     linux_irq);
+		spacemit_espi_vw_arm_s2m_sys_poll(espi);
+	}
+
+	for (i = 0; i < ESPI_VWIRE_IRQ_COUNT; i++) {
+		if (!(rxvw_sts & BIT(i)))
+			continue;
+
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][VW][IRQ] host_irq=%d pending=1 polarity=%s mask=%d linux_irq=%d\n",
+			 i, spacemit_espi_vw_level_str(vw_polarity & BIT(i)),
+			 !!(vw_ctl & ESPI_VW_CTL_IRQ_MASK(i)), linux_irq);
+	}
+
+	for (group = 0; group < 4; group++) {
+		u32 grp_int = ESPI_RXVW_GRP0_INT << group;
+		u8 index, data, gpio_base;
+
+		if (!(int_sts & grp_int))
+			continue;
+
+		index = (rxvw_index >> (group * 8)) & 0xff;
+		data = (rxvw_data >> (group * 8)) & 0xff;
+		if (spacemit_espi_vw_log_s2m_sys_group(espi, group, index,
+							data, "grp", linux_irq)) {
+			spacemit_espi_vw_arm_s2m_sys_poll(espi);
+			continue;
+		}
+
+		if (index >= ESPI_VWIRE_GPIO_GROUP_MIN &&
+		    index <= ESPI_VWIRE_GPIO_GROUP_MAX)
+			gpio_base = (index - ESPI_VWIRE_GPIO_GROUP_MIN) *
+				    ESPI_VWIRE_GPIO_PER_GROUP;
+		else
+			continue;
+
+		for (wire = 0; wire < ESPI_VWIRE_GPIO_PER_GROUP; wire++) {
+			u8 gpio = gpio_base == 0xff ? 0xff : gpio_base + wire;
+			const char *name = gpio < ARRAY_SIZE(spacemit_espi_s2m_gpio_names) ?
+					   spacemit_espi_s2m_gpio_names[gpio] :
+					   "N/A";
+
+			dev_dbg(espi->dev,
+				 "[eSPI][Host][INTR][VW][GPIO] group=%d index=0x%02x name=%s wire=%d level=%s valid=%d linux_irq=%d\n",
+				 group, index, name, wire,
+				 spacemit_espi_vw_level_str(data & BIT(wire)),
+				 !!(data & ESPI_VWIRE_GPIO_VALID(wire)),
+				 linux_irq);
+		}
+	}
+
+	return int_ack;
+}
+
+static irqreturn_t spacemit_espi_irq(int irq, void *dev_id)
+{
+	struct spacemit_espi *espi = dev_id;
+	u32 status = readl(espi->regs + ESPI_SLAVE0_INT_STS);
+	u32 ack = status & (ESPI_ALL_INT & ~ESPI_DNCMD_INT);
+	u32 rxvw_sts = readl(espi->regs + ESPI_SLAVE0_RXVW_STS);
+	u32 vw_ack = 0;
+	bool vw_line = irq == espi->vw_irq;
+	bool log_vw = (status & ESPI_VW_RX_INT) || (vw_line && rxvw_sts);
+
+	if (!status && !log_vw)
+		return IRQ_NONE;
+
+	if (status & ESPI_RXMSG_INT)
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][VW][MSG] RXMSG_INT RXVW_STS=0x%08x RXVW=0x%08x linux_irq=%d\n",
+			 readl(espi->regs + ESPI_SLAVE0_RXVW_STS),
+			 readl(espi->regs + ESPI_SLAVE0_RXVW), irq);
+
+	if (log_vw)
+		vw_ack = spacemit_espi_irq_log_vw(espi, irq, status);
+
+	if (status & ESPI_RXOOB_INT)
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][OOB] RXOOB_INT UP_RXHDR0=0x%08x linux_irq=%d\n",
+			 readl(espi->regs + ESPI_UP_RXHDR), irq);
+
+	if (status & ESPI_FLASH_REQ_INT)
+		dev_dbg(espi->dev,
+			 "[eSPI][Host][INTR][FLASH] FLASH_REQ_INT UP_RXHDR0=0x%08x linux_irq=%d\n",
+			 readl(espi->regs + ESPI_UP_RXHDR), irq);
+
+	spacemit_espi_irq_log_errors(espi, status);
+
+	ack &= ~vw_ack;
+	if (ack)
+		writel(ack, espi->regs + ESPI_SLAVE0_INT_STS);
+
+	return IRQ_HANDLED;
+}
+
 static void spacemit_espi_enable_irqs(struct spacemit_espi *espi)
 {
-	writel(ESPI_ALL_INT, espi->regs + ESPI_SLAVE0_INT_EN);
+	writel(ESPI_ALL_INT & ~ESPI_DNCMD_INT, espi->regs + ESPI_SLAVE0_INT_EN);
 }
 
 static void spacemit_espi_reset_controller(struct spacemit_espi *espi)
@@ -495,8 +1125,10 @@ static void spacemit_espi_program_window(struct spacemit_espi *espi)
 		val |= ESPI_MST_STOP_EN;
 	writel(val, espi->regs + ESPI_GLOBAL_CONTROL_0);
 
-	writel(lower_32_bits(espi->shm_phys), espi->regs + ESPI_PR_BASE_ADDR_MEM0);
-	writel(lower_32_bits(espi->io_phys), espi->regs + ESPI_PR_BASE_ADDR_MEM1);
+	writel(lower_32_bits(espi->shm_phys),
+	       espi->regs + ESPI_PR_BASE_ADDR_MEM0);
+	writel(lower_32_bits(espi->io_phys),
+	       espi->regs + ESPI_PR_BASE_ADDR_MEM1);
 }
 
 static int spacemit_espi_parse_dt(struct platform_device *pdev,
@@ -516,26 +1148,31 @@ static int spacemit_espi_parse_dt(struct platform_device *pdev,
 
 	ret = of_property_read_u32(np, "pr-mem-base-shm", &value);
 	if (ret)
-		return dev_err_probe(dev, ret, "missing eSPI SHM PR base\n");
+		return dev_err_probe(dev, ret,
+				     "missing eSPI SHM PR base\n");
 	espi->shm_phys = value;
 
 	ret = of_property_read_u32(np, "pr-mem-size-shm", &value);
 	if (ret)
-		return dev_err_probe(dev, ret, "missing eSPI SHM PR size\n");
+		return dev_err_probe(dev, ret,
+				     "missing eSPI SHM PR size\n");
 	espi->shm_size = value;
 
 	ret = of_property_read_u32(np, "pr-mem-base-io", &value);
 	if (ret)
-		return dev_err_probe(dev, ret, "missing eSPI IO PR base\n");
+		return dev_err_probe(dev, ret,
+				     "missing eSPI IO PR base\n");
 	espi->io_phys = value;
 
 	ret = of_property_read_u32(np, "pr-mem-size-io", &value);
 	if (ret)
-		return dev_err_probe(dev, ret, "missing eSPI IO PR size\n");
+		return dev_err_probe(dev, ret,
+				     "missing eSPI IO PR size\n");
 	espi->io_size = value;
 
 	if (!espi->shm_size || !espi->io_size)
-		return dev_err_probe(dev, -EINVAL, "invalid eSPI PR window sizes\n");
+		return dev_err_probe(dev, -EINVAL,
+				     "invalid eSPI PR window size\n");
 
 	if (!of_property_read_string(np, "io-mode", &str)) {
 		if (!strcmp(str, "quad"))
@@ -664,6 +1301,8 @@ static int spacemit_espi_init_locked(struct spacemit_espi *espi)
 	spacemit_espi_apply_controller_config(espi, cfg);
 	spacemit_espi_program_window(espi);
 	espi->initialized = true;
+	spacemit_espi_vw_map_s2m_sys_pch(espi);
+	spacemit_espi_vw_seed_s2m_sys_shadow(espi);
 
 	dev_dbg(espi->dev, "controller ready, slave_ready=%d master_cap=0x%08x\n",
 		espi->slave_ready,
@@ -684,6 +1323,8 @@ int spacemit_k3_espi_recover(struct device *dev)
 	if (!espi)
 		return -ENODEV;
 
+	spacemit_espi_vw_stop_s2m_sys_poll(espi);
+
 	mutex_lock(&espi->lock);
 	ret = spacemit_espi_init_locked(espi);
 	mutex_unlock(&espi->lock);
@@ -691,6 +1332,47 @@ int spacemit_k3_espi_recover(struct device *dev)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(spacemit_k3_espi_recover);
+
+static int spacemit_espi_request_irq(struct platform_device *pdev,
+				     struct spacemit_espi *espi,
+				     unsigned int index, const char *name,
+				     int *irq_store)
+{
+	struct device *dev = &pdev->dev;
+	int irq;
+	int ret;
+
+	irq = platform_get_irq_optional(pdev, index);
+	*irq_store = irq;
+
+	if (irq >= 0) {
+		ret = devm_request_irq(dev, irq, spacemit_espi_irq, 0,
+				       dev_name(dev), espi);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to request %s irq\n",
+					     name);
+
+		dev_info(dev,
+			 "[eSPI][Host][INTR] registered %s linux_irq=%d\n",
+			 name, irq);
+		return 0;
+	}
+
+	if (irq == -ENXIO || irq == -ENODEV) {
+		if (!strcmp(name, "main"))
+			dev_warn(dev,
+				 "[eSPI][Host][INTR] no %s irq resource\n",
+				 name);
+		else
+			dev_info(dev,
+				 "[eSPI][Host][INTR] no %s irq resource\n",
+				 name);
+		return 0;
+	}
+
+	return dev_err_probe(dev, irq, "failed to get %s irq\n", name);
+}
 
 static int spacemit_espi_probe(struct platform_device *pdev)
 {
@@ -704,7 +1386,17 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	espi->dev = dev;
+	espi->irq = -ENXIO;
+	espi->vw_irq = -ENXIO;
+	espi->vw_status_view = SPACEMIT_ESPI_VW_VIEW_ALL;
+	espi->io_acpi_data_port = SPACEMIT_ESPI_IO_ACPI_DATA_PORT_DEFAULT;
+	espi->io_acpi_cmd_port = SPACEMIT_ESPI_IO_ACPI_CMD_PORT_DEFAULT;
+	espi->io_kbc_data_port = SPACEMIT_ESPI_IO_KBC_DATA_PORT_DEFAULT;
+	espi->io_kbc_cmd_port = SPACEMIT_ESPI_IO_KBC_CMD_PORT_DEFAULT;
 	mutex_init(&espi->lock);
+	spin_lock_init(&espi->s2m_sys_lock);
+	INIT_DELAYED_WORK(&espi->s2m_sys_poll_work,
+			  spacemit_espi_s2m_sys_poll_work);
 
 	espi->num_clks = devm_clk_bulk_get_all(dev, &espi->clks);
 	if (espi->num_clks < 0)
@@ -729,6 +1421,19 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	ret = spacemit_espi_parse_dt(pdev, espi);
 	if (ret)
 		return ret;
+
+	espi->shm_base = devm_ioremap(dev, espi->shm_phys, espi->shm_size);
+	if (!espi->shm_base)
+		return dev_err_probe(dev, -ENOMEM,
+				     "failed to map eSPI SHM window %pa size=0x%zx\n",
+				     &espi->shm_phys, (size_t)espi->shm_size);
+
+	espi->io_base = devm_ioremap(dev, espi->io_phys, espi->io_size);
+	if (!espi->io_base)
+		return dev_err_probe(dev, -ENOMEM,
+				     "failed to map eSPI IO window %pa size=0x%zx\n",
+				     &espi->io_phys, (size_t)espi->io_size);
+
 	platform_set_drvdata(pdev, espi);
 
 	ret = spacemit_espi_enable_clks(dev, espi);
@@ -746,11 +1451,20 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 		dev_warn(dev, "controller init failed, keeping bootloader state: %d\n",
 			 ret);
 
+	ret = spacemit_espi_request_irq(pdev, espi, 0, "main", &espi->irq);
+	if (ret)
+		goto err_assert_resets;
+
+	ret = spacemit_espi_request_irq(pdev, espi, 1, "vw", &espi->vw_irq);
+	if (ret)
+		goto err_assert_resets;
+
 	ret = devm_of_platform_populate(dev);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to populate child devices\n");
 		goto err_assert_resets;
 	}
+
 
 	return 0;
 
@@ -765,6 +1479,7 @@ static void spacemit_espi_remove(struct platform_device *pdev)
 {
 	struct spacemit_espi *espi = platform_get_drvdata(pdev);
 
+	spacemit_espi_vw_stop_s2m_sys_poll(espi);
 	reset_control_assert(espi->resets);
 	spacemit_espi_disable_clks(espi);
 }
@@ -774,6 +1489,7 @@ static int spacemit_espi_suspend_noirq(struct device *dev)
 {
 	struct spacemit_espi *espi = dev_get_drvdata(dev);
 
+	spacemit_espi_vw_stop_s2m_sys_poll(espi);
 	spacemit_espi_disable_clks(espi);
 	return 0;
 }
