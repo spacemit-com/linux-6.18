@@ -643,6 +643,305 @@ static int spacemit_espi_cmd_set_config(struct spacemit_espi *espi, u16 addr, u3
 	return spacemit_espi_poll_status(espi, ESPI_DNCMD_INT);
 }
 
+static u32 spacemit_espi_vw_shadow_bit(u8 group, u8 wire)
+{
+	return BIT(group * 4 + wire);
+}
+
+static __maybe_unused const struct spacemit_espi_vw_event *
+spacemit_espi_vw_find_m2s_sys_event(const char *name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(spacemit_espi_m2s_sys_events); i++) {
+		if (!strcasecmp(name, spacemit_espi_m2s_sys_events[i].name))
+			return &spacemit_espi_m2s_sys_events[i];
+	}
+
+	return NULL;
+}
+
+static __maybe_unused const struct spacemit_espi_vw_event *
+spacemit_espi_vw_find_s2m_sys_event_by_wire(u8 index, u8 wire)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(spacemit_espi_s2m_sys_events); i++) {
+		const struct spacemit_espi_vw_event *event =
+			&spacemit_espi_s2m_sys_events[i];
+
+		if (event->group == index && event->wire == wire)
+			return event;
+	}
+
+	return NULL;
+}
+
+static bool spacemit_espi_vw_s2m_sys_uses_group_data(u8 index)
+{
+	return index == ESPI_S2M_SYS_PCH_TO_EC0_INDEX ||
+	       index == ESPI_S2M_SYS_PCH_TO_EC1_INDEX;
+}
+
+static void spacemit_espi_vw_clear_s2m_sys_group_cache(struct spacemit_espi *espi,
+						       u8 index)
+{
+	unsigned long flags;
+
+	if (!spacemit_espi_vw_s2m_sys_uses_group_data(index))
+		return;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	espi->s2m_sys_group_level[index] = 0;
+	espi->s2m_sys_group_valid[index] = 0;
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+}
+
+static bool
+spacemit_espi_vw_s2m_sys_group_snapshot(const struct spacemit_espi_vw_snapshot *st,
+					u8 index, u8 wire, bool *level)
+{
+	int group;
+
+	for (group = 0; group < ESPI_VWIRE_RX_GROUP_COUNT; group++) {
+		u8 group_index = (st->rxvw_index >> (group * 8)) & 0xff;
+		u8 data = (st->rxvw_data >> (group * 8)) & 0xff;
+
+		if (group_index != index || !(st->vw_ctl & BIT(group)) ||
+		    !(data & ESPI_VWIRE_SYSTEM_VALID(wire)))
+			continue;
+
+		*level = !!(data & ESPI_VWIRE_SYSTEM_LEVEL(wire));
+		return true;
+	}
+
+	return false;
+}
+
+static int spacemit_espi_vw_put_locked(struct spacemit_espi *espi, u8 index, u8 data)
+{
+	int ret;
+
+	ret = spacemit_espi_wait_tx_idle(espi);
+	if (ret)
+		return ret;
+
+	spacemit_espi_write_hdr(espi, 0, 0);
+	writel(index | ((u32)data << 8), espi->regs + ESPI_DN_TXDATA_PORT);
+	spacemit_espi_trigger_cmd(espi, ESPI_DNCMD_PUT_VW);
+
+	return spacemit_espi_poll_status(espi, ESPI_DNCMD_INT);
+}
+
+static __maybe_unused int spacemit_espi_vw_put_irq_locked(struct spacemit_espi *espi,
+					   u8 irq, bool level)
+{
+	if (irq >= ESPI_VWIRE_IRQ_COUNT)
+		return -EINVAL;
+
+	dev_warn_once(espi->dev,
+		 "[eSPI][VW][IRQ] IRQ%u: Host->EC IRQ virtual wires are S2M (EC->Host) only\n",
+		 irq);
+	return -EOPNOTSUPP;
+}
+
+static __maybe_unused int spacemit_espi_vw_put_sys_locked(struct spacemit_espi *espi,
+					   u8 group, u8 wire, bool level)
+{
+	int ret;
+	u8 data;
+
+	if (group < ESPI_VWIRE_SYS_GROUP_MIN ||
+	    group > ESPI_VWIRE_SYS_GROUP_MAX || wire > 3)
+		return -EINVAL;
+
+	data = ESPI_VWIRE_SYSTEM_VALID(wire);
+	if (level)
+		data |= ESPI_VWIRE_SYSTEM_LEVEL(wire);
+
+	ret = spacemit_espi_vw_put_locked(espi, group, data);
+	if (ret)
+		return ret;
+
+	if (group * 4 + wire < 32) {
+		if (level)
+			espi->m2s_sys_shadow |=
+				spacemit_espi_vw_shadow_bit(group, wire);
+		else
+			espi->m2s_sys_shadow &=
+				~spacemit_espi_vw_shadow_bit(group, wire);
+	}
+	espi->m2s_sys_valid[group] |= BIT(wire);
+	if (level)
+		espi->m2s_sys_level[group] |= BIT(wire);
+	else
+		espi->m2s_sys_level[group] &= ~BIT(wire);
+
+	dev_info(espi->dev,
+		 "[eSPI][VW][M2S Host->EC][SYS] index=0x%02x wire=%u state=%s\n",
+		 group, wire, level ? "high" : "low");
+	return 0;
+}
+
+static __maybe_unused int spacemit_espi_vw_put_gpio_locked(struct spacemit_espi *espi,
+					    u8 group, u8 wire, bool level)
+{
+	int ret;
+	u8 data;
+	u16 bit;
+
+	if (group < ESPI_VWIRE_GPIO_GROUP_MIN ||
+	    group > ESPI_VWIRE_GPIO_GROUP_MAX || wire > 3)
+		return -EINVAL;
+
+	data = ESPI_VWIRE_GPIO_VALID(wire);
+	if (level)
+		data |= ESPI_VWIRE_GPIO_LEVEL(wire);
+
+	ret = spacemit_espi_vw_put_locked(espi, group, data);
+	if (ret)
+		return ret;
+
+	bit = BIT((group - ESPI_VWIRE_GPIO_GROUP_MIN) * 4 + wire);
+	espi->m2s_gpio_valid_shadow |= bit;
+	if (level)
+		espi->m2s_gpio_level_shadow |= bit;
+	else
+		espi->m2s_gpio_level_shadow &= ~bit;
+
+	dev_info(espi->dev,
+		 "[eSPI][VW][M2S Host->EC][GPIO] index=0x%02x wire=%u state=%s\n",
+		 group, wire, level ? "high" : "low");
+	return 0;
+}
+
+static const char *spacemit_espi_vw_level_str(bool high)
+{
+	return high ? "high" : "low";
+}
+
+static __maybe_unused const char *spacemit_espi_yes_no(bool value)
+{
+	return value ? "yes" : "no";
+}
+
+static const char *spacemit_espi_vw_asserted_str(bool level, bool active_low)
+{
+	return (active_low ? !level : level) ? "yes" : "no";
+}
+
+static __maybe_unused void spacemit_espi_vw_read_snapshot(struct spacemit_espi *espi,
+					   struct spacemit_espi_vw_snapshot *st)
+{
+	st->int_sts = readl(espi->regs + ESPI_SLAVE0_INT_STS);
+	st->rxvw_sts = readl(espi->regs + ESPI_SLAVE0_RXVW_STS);
+	st->rxvw = readl(espi->regs + ESPI_SLAVE0_RXVW);
+	st->rxvw_data = readl(espi->regs + ESPI_SLAVE0_RXVW_DATA);
+	st->rxvw_index = readl(espi->regs + ESPI_SLAVE0_RXVW_INDEX);
+	st->vw_ctl = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	st->vw_polarity = readl(espi->regs + ESPI_SLAVE0_VW_POLARITY);
+	st->m2s_sts = readl(espi->regs + ESPI_SLAVE0_M2S_STS);
+	st->m2s_mask = readl(espi->regs + ESPI_SLAVE0_M2S_MASK);
+	st->s2m_mask = readl(espi->regs + ESPI_SLAVE0_S2M_MASK);
+}
+
+static __maybe_unused bool spacemit_espi_vw_s2m_sys_current_level(struct spacemit_espi *espi,
+						   const struct spacemit_espi_vw_snapshot *st,
+						   const struct spacemit_espi_vw_event *event)
+{
+	bool level;
+
+	if (spacemit_espi_vw_s2m_sys_uses_group_data(event->group)) {
+		if (spacemit_espi_vw_s2m_sys_group_snapshot(st, event->group,
+							    event->wire,
+							    &level))
+			return level;
+
+		return !!(espi->s2m_sys_group_level[event->group] &
+			  BIT(event->wire));
+	}
+
+	return !!(st->rxvw & event->reg_bit);
+}
+
+static __maybe_unused bool spacemit_espi_vw_s2m_sys_current_valid(struct spacemit_espi *espi,
+						   const struct spacemit_espi_vw_snapshot *st,
+						   const struct spacemit_espi_vw_event *event)
+{
+	bool level;
+
+	if (!spacemit_espi_vw_s2m_sys_uses_group_data(event->group))
+		return true;
+
+	if (spacemit_espi_vw_s2m_sys_group_snapshot(st, event->group,
+						    event->wire, &level))
+		return true;
+
+	return !!(espi->s2m_sys_group_valid[event->group] &
+		  BIT(event->wire));
+}
+
+static void spacemit_espi_vw_seed_s2m_sys_shadow(struct spacemit_espi *espi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	espi->s2m_sys_shadow = readl(espi->regs + ESPI_SLAVE0_RXVW);
+	espi->s2m_sys_shadow_valid = true;
+	memset(espi->s2m_sys_group_level, 0,
+	       sizeof(espi->s2m_sys_group_level));
+	memset(espi->s2m_sys_group_valid, 0,
+	       sizeof(espi->s2m_sys_group_valid));
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+}
+
+static void spacemit_espi_vw_stop_s2m_sys_poll(struct spacemit_espi *espi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	espi->s2m_sys_poll_until = 0;
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+
+	cancel_delayed_work_sync(&espi->s2m_sys_poll_work);
+}
+
+static __maybe_unused void spacemit_espi_vw_stop_s2m_sys_poll_locked(struct spacemit_espi *espi)
+{
+	lockdep_assert_held(&espi->s2m_sys_lock);
+	espi->s2m_sys_poll_until = 0;
+	cancel_delayed_work(&espi->s2m_sys_poll_work);
+}
+
+static void spacemit_espi_vw_map_rx_group(struct spacemit_espi *espi,
+					  u8 group, u8 index)
+{
+	u32 val;
+	u8 old_index;
+
+	val = readl(espi->regs + ESPI_SLAVE0_RXVW_INDEX);
+	old_index = (val >> (group * 8)) & 0xff;
+	val &= ~(0xff << (group * 8));
+	val |= (u32)index << (group * 8);
+	writel(val, espi->regs + ESPI_SLAVE0_RXVW_INDEX);
+
+	val = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	val |= BIT(group);
+	writel(val, espi->regs + ESPI_SLAVE0_VW_CTL);
+
+	if (old_index != index)
+		spacemit_espi_vw_clear_s2m_sys_group_cache(espi, old_index);
+	spacemit_espi_vw_clear_s2m_sys_group_cache(espi, index);
+}
+
+static void spacemit_espi_vw_map_s2m_sys_pch(struct spacemit_espi *espi)
+{
+	spacemit_espi_vw_map_rx_group(espi, 0,
+				      ESPI_S2M_SYS_PCH_TO_EC0_INDEX);
+	spacemit_espi_vw_map_rx_group(espi, 1,
+				      ESPI_S2M_SYS_PCH_TO_EC1_INDEX);
+}
+
 /* Forward declarations: VW runtime helpers used by the IRQ handler and
  * controller init path below, defined in the Virtual Wire core section. */
 static const char *spacemit_espi_vw_asserted_str(bool level, bool active_low);
@@ -1446,11 +1745,6 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 		goto err_disable_clks;
 	}
 
-	ret = spacemit_k3_espi_recover(dev);
-	if (ret)
-		dev_warn(dev, "controller init failed, keeping bootloader state: %d\n",
-			 ret);
-
 	ret = spacemit_espi_request_irq(pdev, espi, 0, "main", &espi->irq);
 	if (ret)
 		goto err_assert_resets;
@@ -1458,6 +1752,11 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	ret = spacemit_espi_request_irq(pdev, espi, 1, "vw", &espi->vw_irq);
 	if (ret)
 		goto err_assert_resets;
+
+	ret = spacemit_k3_espi_recover(dev);
+	if (ret)
+		dev_warn(dev, "controller init failed, keeping bootloader state: %d\n",
+			 ret);
 
 	ret = devm_of_platform_populate(dev);
 	if (ret) {
