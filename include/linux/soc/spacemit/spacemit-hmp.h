@@ -4,13 +4,15 @@
 #ifndef _SPACEMIT_HMP_H_
 #define _SPACEMIT_HMP_H_
 
+#include <linux/init.h>
+
 typedef enum {
 	/* regular thread is the default type, should be 0 */
 	HMP_REGULAR = 0,
 	HMP_AI = 1,
 } hmp_type_e;
 
-void hmp_cpumask_init(void);
+void __init hmp_cpumask_init(void);
 bool hmp_set_default_cpumask(struct task_struct *p);
 bool hmp_cpu_can_offline(unsigned int cpu);
 int hmp_cpu_affinity_restrict(struct task_struct *p, const struct cpumask *new_mask);
