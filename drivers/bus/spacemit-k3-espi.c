@@ -23,6 +23,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/reset.h>
@@ -449,11 +450,11 @@ static const char * const spacemit_espi_s2m_gpio_names[] = {
 
 static int spacemit_espi_init_locked(struct spacemit_espi *espi);
 
-static bool spacemit_espi_property_enabled(struct device_node *np,
+static bool spacemit_espi_property_enabled(struct device *dev,
 					   const char *name, bool default_value)
 {
-	if (of_find_property(np, name, NULL))
-		return of_property_read_bool(np, name);
+	if (device_property_present(dev, name))
+		return device_property_read_bool(dev, name);
 
 	return default_value;
 }
@@ -1584,40 +1585,39 @@ static void spacemit_espi_program_window(struct spacemit_espi *espi)
 	       espi->regs + ESPI_PR_BASE_ADDR_MEM1);
 }
 
-static int spacemit_espi_parse_dt(struct platform_device *pdev,
+static int spacemit_espi_parse_properties(struct platform_device *pdev,
 				  struct spacemit_espi *espi)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *np = dev->of_node;
 	const char *str;
 	u32 value;
 	int ret;
 
 	espi->op_freq_mhz = SPACEMIT_ESPI_DEFAULT_FREQ_MHZ;
-	of_property_read_u32(np, "operating-frequency", &espi->op_freq_mhz);
+	device_property_read_u32(dev, "operating-frequency", &espi->op_freq_mhz);
 
 	espi->watchdog_timeout = SPACEMIT_ESPI_DEFAULT_WDT;
-	of_property_read_u32(np, "watchdog-timeout", &espi->watchdog_timeout);
+	device_property_read_u32(dev, "watchdog-timeout", &espi->watchdog_timeout);
 
-	ret = of_property_read_u32(np, "pr-mem-base-shm", &value);
+	ret = device_property_read_u32(dev, "pr-mem-base-shm", &value);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "missing eSPI SHM PR base\n");
 	espi->shm_phys = value;
 
-	ret = of_property_read_u32(np, "pr-mem-size-shm", &value);
+	ret = device_property_read_u32(dev, "pr-mem-size-shm", &value);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "missing eSPI SHM PR size\n");
 	espi->shm_size = value;
 
-	ret = of_property_read_u32(np, "pr-mem-base-io", &value);
+	ret = device_property_read_u32(dev, "pr-mem-base-io", &value);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "missing eSPI IO PR base\n");
 	espi->io_phys = value;
 
-	ret = of_property_read_u32(np, "pr-mem-size-io", &value);
+	ret = device_property_read_u32(dev, "pr-mem-size-io", &value);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "missing eSPI IO PR size\n");
@@ -1627,7 +1627,7 @@ static int spacemit_espi_parse_dt(struct platform_device *pdev,
 		return dev_err_probe(dev, -EINVAL,
 				     "invalid eSPI PR window size\n");
 
-	if (!of_property_read_string(np, "io-mode", &str)) {
+	if (!device_property_read_string(dev, "io-mode", &str)) {
 		if (!strcmp(str, "quad"))
 			espi->io_mode = ESPI_GEN_IO_MODE_QUAD;
 		else if (!strcmp(str, "dual"))
@@ -1638,30 +1638,30 @@ static int spacemit_espi_parse_dt(struct platform_device *pdev,
 		espi->io_mode = ESPI_GEN_IO_MODE_SINGLE;
 	}
 
-	if (!of_property_read_string(np, "alert-mode", &str))
+	if (!device_property_read_string(dev, "alert-mode", &str))
 		espi->alert_pin_mode = !strcmp(str, "pin");
 	else
 		espi->alert_pin_mode = false;
 
-	if (!of_property_read_string(np, "alert-type", &str))
+	if (!device_property_read_string(dev, "alert-type", &str))
 		espi->alert_open_drain = !strcmp(str, "open-drain");
 	else
 		espi->alert_open_drain = true;
 
-	espi->crc_enable = spacemit_espi_property_enabled(np, "crc-enable", true);
-	espi->enable_peri = spacemit_espi_property_enabled(np,
+	espi->crc_enable = spacemit_espi_property_enabled(dev, "crc-enable", true);
+	espi->enable_peri = spacemit_espi_property_enabled(dev,
 						"peripheral-channel-enable",
 						true);
-	espi->enable_vwire = spacemit_espi_property_enabled(np,
+	espi->enable_vwire = spacemit_espi_property_enabled(dev,
 						"vwire-channel-enable",
 						true);
-	espi->enable_oob = spacemit_espi_property_enabled(np,
+	espi->enable_oob = spacemit_espi_property_enabled(dev,
 						"oob-channel-enable",
 						true);
-	espi->enable_flash = spacemit_espi_property_enabled(np,
+	espi->enable_flash = spacemit_espi_property_enabled(dev,
 						"flash-channel-enable",
 						true);
-	espi->auto_gating = spacemit_espi_property_enabled(np,
+	espi->auto_gating = spacemit_espi_property_enabled(dev,
 						"auto-gating-enable",
 						true);
 
@@ -1875,7 +1875,7 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	if (IS_ERR(espi->regs))
 		return PTR_ERR(espi->regs);
 
-	ret = spacemit_espi_parse_dt(pdev, espi);
+	ret = spacemit_espi_parse_properties(pdev, espi);
 	if (ret)
 		return ret;
 
