@@ -214,6 +214,8 @@ struct acpi_ec {
 	unsigned int queries_in_progress;
 	bool busy_polling;
 	unsigned int polling_guard;
+	bool io_translated;
+	bool io_xlat_required;
 };
 
 extern struct acpi_ec *first_ec;

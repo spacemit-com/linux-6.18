@@ -30,7 +30,9 @@
 #include <linux/suspend.h>
 #include <linux/acpi.h>
 #include <linux/dmi.h>
+#include <linux/io.h>
 #include <asm/io.h>
+#include <linux/logic_pio.h>
 
 #include "internal.h"
 
@@ -229,6 +231,8 @@ static int EC_FLAGS_CLEAR_ON_RESUME; /* Needs acpi_ec_clear() on boot/resume */
 	ec_dbg(EC_DBG_EVT, fmt, ##__VA_ARGS__)
 #define ec_dbg_ref(ec, fmt, ...) \
 	ec_dbg_raw("%lu: " fmt, ec->reference_count, ## __VA_ARGS__)
+
+static void acpi_ec_translate_io_ports(struct acpi_ec *ec);
 
 /* --------------------------------------------------------------------------
  *                           Device Flags
@@ -788,6 +792,15 @@ static int acpi_ec_transaction_unlocked(struct acpi_ec *ec,
 	if (t->rdata)
 		memset(t->rdata, 0, t->rlen);
 
+	if (ec->io_xlat_required && !ec->io_translated) {
+		acpi_ec_translate_io_ports(ec);
+		if (!ec->io_translated) {
+			pr_debug("EC: eSPI logic_pio not ready, deferring (cmd=0x%lx)\n",
+				 ec->command_addr);
+			return -ENODEV;
+		}
+	}
+
 	/* start transaction */
 	spin_lock_irqsave(&ec->lock, tmp);
 	/* Enable GPE for command processing (IBF=0/OBF=1) */
@@ -1324,6 +1337,21 @@ static void acpi_ec_handle_interrupt(struct acpi_ec *ec)
 	spin_unlock_irqrestore(&ec->lock, flags);
 }
 
+/**
+ * acpi_ec_notify_sci - Notify the EC driver that a SCI event is pending.
+ * @ec: The ACPI EC instance (use first_ec for the system EC).
+ *
+ * Called from platform-specific interrupt glue (e.g. eSPI VW SCI notifier)
+ * when the EC SCI virtual wire asserts, indicating a pending _Qxx event.
+ * Safe to call from hard-IRQ context.
+ */
+void acpi_ec_notify_sci(struct acpi_ec *ec)
+{
+	if (ec)
+		acpi_ec_handle_interrupt(ec);
+}
+EXPORT_SYMBOL_GPL(acpi_ec_notify_sci);
+
 static u32 acpi_ec_gpe_handler(acpi_handle gpe_device,
 			       u32 gpe_number, void *data)
 {
@@ -1356,6 +1384,25 @@ acpi_ec_space_handler(u32 function, acpi_physical_address address,
 
 	if (function != ACPI_READ && function != ACPI_WRITE)
 		return AE_BAD_PARAMETER;
+
+	/*
+	 * On platforms where the EC ports are serviced by an eSPI host
+	 * controller (logic_pio INDIRECT range), the boot DSDT EC may be
+	 * dispatched from AML (e.g. _STA during the ACPI namespace scan)
+	 * before the eSPI driver has registered its I/O range. Issuing any
+	 * inb()/outb() at that point dereferences dead PCI I/O space and
+	 * oopses, so attempt a lazy translation and reject the access until
+	 * the range becomes available. The dependent devices are re-scanned
+	 * once their _DEP dependencies are cleared.
+	 */
+	if (ec->io_xlat_required && !ec->io_translated) {
+		acpi_ec_translate_io_ports(ec);
+		if (!ec->io_translated) {
+			pr_debug("EC: eSPI logic_pio not ready, rejecting opregion access (addr=0x%llx)\n",
+				 (unsigned long long)address);
+			return AE_NOT_FOUND;
+		}
+	}
 
 	mutex_lock(&ec->mutex);
 
@@ -1471,6 +1518,28 @@ ec_parse_device(acpi_handle handle, u32 Level, void *context, void **retval)
 		return status;
 	if (ec->data_addr == 0 || ec->command_addr == 0)
 		return AE_OK;
+
+	/*
+	 * On the SpacemiT K3 (RISC-V) platform the EC command/data ports
+	 * (SystemIO 0x62/0x66) are not real CPU I/O ports; they are serviced
+	 * by the parent eSPI host controller (HID SPMT0010), which registers
+	 * a logic_pio INDIRECT range for its host I/O window. Translate the
+	 * raw _CRS port numbers into the logical PIO addresses for that range
+	 * so the standard inb()/outb() path (mapped to logic_inb/logic_outb)
+	 * dispatches into the eSPI driver instead of the dead PCI I/O space.
+	 */
+	{
+		acpi_handle parent;
+		struct acpi_device_info *info;
+
+		if (ACPI_SUCCESS(acpi_get_parent(handle, &parent)) &&
+		    ACPI_SUCCESS(acpi_get_object_info(parent, &info))) {
+			if ((info->valid & ACPI_VALID_HID) &&
+			    !strcmp(info->hardware_id.string, "SPMT0010"))
+				ec->io_xlat_required = true;
+			kfree(info);
+		}
+	}
 
 	/* Get GPE bit assignment (EC events). */
 	/* TODO: Add support for _GPE returning a package */
@@ -1674,6 +1743,54 @@ static int acpi_ec_setup(struct acpi_ec *ec, struct acpi_device *device, bool ca
 	return ret;
 }
 
+static void acpi_ec_translate_io_ports(struct acpi_ec *ec)
+{
+	acpi_handle parent;
+	struct acpi_device *parent_adev;
+	struct fwnode_handle *fwnode;
+	unsigned long cmd_pio, data_pio;
+
+	if (ec->io_translated || !ec->handle)
+		return;
+	if (ACPI_FAILURE(acpi_get_parent(ec->handle, &parent)))
+		return;
+	parent_adev = acpi_fetch_acpi_dev(parent);
+	if (!parent_adev)
+		return;
+	fwnode = acpi_fwnode_handle(parent_adev);
+	if (!find_io_range_by_fwnode(fwnode))
+		return;
+
+	/* Refuse to translate if the parent platform device is not yet bound:
+	 * the eSPI host driver registers its logic_pio ops at probe time, so
+	 * a range that exists but whose device is unbound has no valid ops and
+	 * logic_pio_trans_hwaddr() will return the raw hw address unchanged,
+	 * causing logic_inb() to fall through to inb(PCI_IOBASE + addr). */
+	{
+		struct device *parent_dev = acpi_get_first_physical_node(parent_adev);
+
+		if (!parent_dev || !device_is_bound(parent_dev))
+			return;
+	}
+
+	cmd_pio = logic_pio_trans_hwaddr(fwnode, ec->command_addr, 1);
+	data_pio = logic_pio_trans_hwaddr(fwnode, ec->data_addr, 1);
+	if (cmd_pio == ~0UL || data_pio == ~0UL) {
+		pr_err("EC: eSPI logic_pio range not ready, cannot translate ports\n");
+		return;
+	}
+
+	mutex_lock(&ec->mutex);
+	if (!ec->io_translated) {
+		ec->command_addr = cmd_pio;
+		ec->data_addr = data_pio;
+		ec->io_translated = true;
+		pr_info("EC: routing IO via eSPI logic_pio data=0x%lx cmd=0x%lx\n",
+			ec->data_addr, ec->command_addr);
+	}
+	mutex_unlock(&ec->mutex);
+}
+
 static int acpi_ec_add(struct acpi_device *device)
 {
 	struct acpi_ec *ec;
@@ -1717,6 +1834,8 @@ static int acpi_ec_add(struct acpi_device *device)
 			ec = boot_ec;
 		}
 	}
+
+	acpi_ec_translate_io_ports(ec);
 
 	ret = acpi_ec_setup(ec, device, true);
 	if (ret)
