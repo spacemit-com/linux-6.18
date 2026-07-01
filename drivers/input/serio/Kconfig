@@ -319,4 +319,15 @@ config USERIO
 
 	  If you are unsure, say N.
 
+config SERIO_SPACEMIT_K3_KBC
+	tristate "SpacemiT K3 PS/2 KBC serio driver"
+	depends on ACPI && SPACEMIT_ESPI_BUS && HAS_IOPORT
+	default y
+	help
+	  Serio driver for the 8042-compatible PS/2 Keyboard Controller
+	  exposed by the EC over the SpacemiT K3 eSPI bus. Enables
+	  interrupt-driven keyboard input via the eSPI VW IRQ domain.
+
+	  Say Y or M here if you have a SpacemiT K3 board with a PS/2 keyboard.
+
 endif
