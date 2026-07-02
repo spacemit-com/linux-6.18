@@ -220,6 +220,9 @@ struct acpi_ec {
 
 extern struct acpi_ec *first_ec;
 
+/* Exported for platform-specific EC SCI glue drivers (e.g. spacemit-k3-ec-sci) */
+void acpi_ec_notify_sci(struct acpi_ec *ec);
+
 /* If we find an EC via the ECDT, we need to keep a ptr to its context */
 /* External interfaces use first EC only, so remember */
 typedef int (*acpi_ec_query_func) (void *data);
