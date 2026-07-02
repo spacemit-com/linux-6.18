@@ -22,6 +22,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -156,6 +157,8 @@
 
 #define ESPI_RXVW_SYS_EVT_STS		BIT(29)
 #define ESPI_RXVW_IRQ_STS_MASK		GENMASK(23, 0)
+/* Bit 16 of RXVW = s2m system group offset for SCI (group 6 wire 0, active-low) */
+#define ESPI_RXVW_SCI_BIT		BIT(16)
 
 #define ESPI_VW_CTL_IRQ_MASK(n)	BIT((n) + 8)
 
@@ -293,6 +296,7 @@ struct spacemit_espi {
 	int vw_irq;
 	struct irq_domain *vw_irq_domain;
 	raw_spinlock_t vw_irq_lock; /* protects VW_CTL register */
+	struct raw_notifier_head sci_notifier; /* called when SCI VW asserts */
 	u16 io_acpi_data_port;
 	u16 io_acpi_cmd_port;
 	u16 io_kbc_data_port;
@@ -1198,6 +1202,12 @@ static bool spacemit_espi_vw_log_s2m_sys_changes(struct spacemit_espi *espi,
 		  ESPI_S2M_SYS_EVENT_MASK;
 	espi->s2m_sys_shadow = rxvw;
 	espi->s2m_sys_shadow_valid = true;
+
+	/* Fire SCI notifier under s2m_sys_lock to serialise against
+	 * register/unregister which also hold this lock. */
+	if ((changed & ESPI_RXVW_SCI_BIT) && !(rxvw & ESPI_RXVW_SCI_BIT))
+		raw_notifier_call_chain(&espi->sci_notifier, 0, NULL);
+
 	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
 
 	changed &= ESPI_S2M_SYS_EVENT_MASK;
@@ -1919,6 +1929,7 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	mutex_init(&espi->lock);
 	spin_lock_init(&espi->s2m_sys_lock);
 	raw_spin_lock_init(&espi->vw_irq_lock);
+	RAW_INIT_NOTIFIER_HEAD(&espi->sci_notifier);
 	INIT_DELAYED_WORK(&espi->s2m_sys_poll_work,
 			  spacemit_espi_s2m_sys_poll_work);
 
@@ -2056,6 +2067,51 @@ int spacemit_k3_espi_get_vw_irq(struct device *espi_dev, unsigned int hw_irq)
 	return virq > 0 ? virq : -ENXIO;
 }
 EXPORT_SYMBOL_GPL(spacemit_k3_espi_get_vw_irq);
+
+/**
+ * spacemit_k3_espi_register_sci_notifier - Register a callback for EC SCI events.
+ * @espi_dev: The eSPI host platform_device's &struct device.
+ * @nb:       Notifier block. May be called in either hardirq context (from the
+ *            VW ISR) or process context (from the s2m poll work). Callbacks
+ *            must not sleep and must be safe to invoke from either context.
+ *
+ * The notifier is called whenever the EC SCI virtual wire transitions to
+ * asserted (active-low: ESPI_RXVW_SCI_BIT goes 0 in RXVW register).
+ */
+int spacemit_k3_espi_register_sci_notifier(struct device *espi_dev,
+					   struct notifier_block *nb)
+{
+	struct spacemit_espi *espi = dev_get_drvdata(espi_dev);
+	unsigned long flags;
+	int ret;
+
+	if (!espi)
+		return -ENODEV;
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	ret = raw_notifier_chain_register(&espi->sci_notifier, nb);
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(spacemit_k3_espi_register_sci_notifier);
+
+/**
+ * spacemit_k3_espi_unregister_sci_notifier - Remove a previously registered SCI notifier.
+ */
+int spacemit_k3_espi_unregister_sci_notifier(struct device *espi_dev,
+					     struct notifier_block *nb)
+{
+	struct spacemit_espi *espi = dev_get_drvdata(espi_dev);
+	unsigned long flags;
+	int ret;
+
+	if (!espi)
+		return -ENODEV;
+	spin_lock_irqsave(&espi->s2m_sys_lock, flags);
+	ret = raw_notifier_chain_unregister(&espi->sci_notifier, nb);
+	spin_unlock_irqrestore(&espi->s2m_sys_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(spacemit_k3_espi_unregister_sci_notifier);
 
 #ifdef CONFIG_PM_SLEEP
 static int spacemit_espi_suspend_noirq(struct device *dev)
