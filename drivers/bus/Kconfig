@@ -171,13 +171,15 @@ config QCOM_SSC_BLOCK_BUS
 
 config SPACEMIT_ESPI_BUS
 	bool "SpacemiT eSPI controller bus driver"
-	depends on OF && SOC_SPACEMIT_K3
+	depends on (OF || ACPI) && SOC_SPACEMIT_K3
+	select INDIRECT_PIO
 	default y
 	help
-	  Enable the minimal SpacemiT eSPI controller glue driver used to
-	  populate child devices and keep the controller clocks enabled while
-	  the system is active. The current implementation only handles the
-	  clock state needed for system suspend and resume.
+	  Enable the SpacemiT eSPI controller glue driver. It populates child
+	  devices, manages the controller clocks across system suspend/resume,
+	  and on ACPI boots registers the host I/O window as a logic_pio range
+	  so the ACPI Embedded Controller can reach the EC over the eSPI
+	  peripheral channel.
 
 config STM32_FIREWALL
 	bool "STM32 Firewall framework"

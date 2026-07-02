@@ -26,7 +26,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/acpi.h>
 #include <linux/property.h>
+#include <linux/logic_pio.h>
+#include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/reset.h>
@@ -292,6 +295,8 @@ struct spacemit_espi {
 	void __iomem *io_base;
 	resource_size_t io_phys;
 	resource_size_t io_size;
+	struct logic_pio_hwaddr *io_range;
+	unsigned long io_pio_start;
 	int irq;
 	int vw_irq;
 	struct irq_domain *vw_irq_domain;
@@ -1787,6 +1792,43 @@ static int spacemit_espi_init_locked(struct spacemit_espi *espi)
 	espi->flash_rx_valid = false;
 	espi->flash_rx_len = 0;
 
+	if (has_acpi_companion(espi->dev)) {
+		/*
+		 * ACPI / UEFI handoff path.
+		 *
+		 * UEFI has already completed the full eSPI bring-up: pin-mux,
+		 * clock/reset ungating, in-band reset, capability negotiation
+		 * with the EC slave, and IO/SHM window programming.
+		 * Re-doing any of that would send a second in-band reset to an
+		 * already-running EC, disrupting VW state and ACPI OpRegion
+		 * operation.
+		 *
+		 * Limit Linux-side init to what is genuinely required:
+		 *   - re-arm the interrupt mask (UEFI may have left it in an
+		 *     arbitrary state after ExitBootServices)
+		 *   - clear any stale pending interrupts
+		 *   - re-program the host-side window registers so the kernel's
+		 *     parsed addresses are reflected in the controller
+		 *   - set up VW mappings for the Linux VW state machine
+		 *
+		 * Trust the slave as ready; capability negotiation is not
+		 * repeated.
+		 */
+		spacemit_espi_enable_irqs(espi);
+		writel(ESPI_ALL_INT, espi->regs + ESPI_SLAVE0_INT_STS);
+		spacemit_espi_program_window(espi);
+		espi->slave_ready = true;
+		espi->initialized = true;
+		spacemit_espi_vw_map_s2m_sys_pch(espi);
+		spacemit_espi_vw_seed_s2m_sys_shadow(espi);
+		dev_dbg(espi->dev,
+			"controller resumed from firmware, slave_ready=1\n");
+		return 0;
+	}
+
+	/*
+	 * OF / DT path: full hardware initialisation.
+	 */
 	ret = spacemit_espi_enable_clks(espi->dev, espi);
 	if (ret)
 		return ret;
@@ -1892,7 +1934,7 @@ static int spacemit_espi_request_irq(struct platform_device *pdev,
 		return 0;
 	}
 
-	if (irq == -ENXIO || irq == -ENODEV) {
+	if (irq == -ENXIO || irq == -ENODEV || irq == -EINVAL) {
 		if (!strcmp(name, "main"))
 			dev_warn(dev,
 				 "[eSPI][Host][INTR] no %s irq resource\n",
@@ -1906,6 +1948,188 @@ static int spacemit_espi_request_irq(struct platform_device *pdev,
 
 	return dev_err_probe(dev, irq, "failed to get %s irq\n", name);
 }
+
+/*
+ * logic_pio callbacks — dispatch inb()/outb() from the ACPI EC driver
+ * (and other consumers) into the eSPI IO window aperture.
+ */
+static u32 spacemit_espi_pio_in(void *hostdata, unsigned long port,
+				size_t dwidth)
+{
+	struct spacemit_espi *espi = hostdata;
+	unsigned long off = port - espi->io_pio_start;
+
+	if (WARN_ON_ONCE(off >= espi->io_size))
+		return (u32)~0;
+
+	switch (dwidth) {
+	case 1: return ioread8(espi->io_base + off);
+	case 2: return ioread16(espi->io_base + off);
+	default: return ioread32(espi->io_base + off);
+	}
+}
+
+static void spacemit_espi_pio_out(void *hostdata, unsigned long port,
+				  u32 value, size_t dwidth)
+{
+	struct spacemit_espi *espi = hostdata;
+	unsigned long off = port - espi->io_pio_start;
+
+	if (WARN_ON_ONCE(off >= espi->io_size))
+		return;
+
+	switch (dwidth) {
+	case 1: iowrite8(value,  espi->io_base + off); break;
+	case 2: iowrite16(value, espi->io_base + off); break;
+	default: iowrite32(value, espi->io_base + off); break;
+	}
+}
+
+static const struct logic_pio_host_ops spacemit_espi_pio_ops = {
+	.in  = spacemit_espi_pio_in,
+	.out = spacemit_espi_pio_out,
+};
+
+/*
+ * Register the eSPI host IO window as a logic_pio INDIRECT range so that
+ * inb()/outb() calls (e.g. from the ACPI EC driver for ports 0x62/0x66)
+ * are dispatched into the eSPI IO aperture.
+ */
+static int spacemit_espi_register_pio(struct spacemit_espi *espi)
+{
+	struct logic_pio_hwaddr *range;
+	int ret;
+
+	range = devm_kzalloc(espi->dev, sizeof(*range), GFP_KERNEL);
+	if (!range)
+		return -ENOMEM;
+
+	range->fwnode  = dev_fwnode(espi->dev);
+	range->flags   = LOGIC_PIO_INDIRECT;
+	range->size    = PIO_INDIRECT_SIZE;
+	range->hw_start = 0;
+	range->hostdata = espi;
+	range->ops     = &spacemit_espi_pio_ops;
+
+	ret = logic_pio_register_range(range);
+	if (ret == -EEXIST) {
+		/* A range covering this fwnode already exists (e.g. reprobe).
+		 * Use the existing entry so io_start is valid. */
+		range = find_io_range_by_fwnode(dev_fwnode(espi->dev));
+		if (!range)
+			return -ENODEV;
+	} else if (ret) {
+		return ret;
+	}
+
+	espi->io_range    = range;
+	espi->io_pio_start = range->io_start;
+	return 0;
+}
+
+#ifdef CONFIG_ACPI
+static int spacemit_espi_acpi_add_child(struct acpi_device *child, void *data)
+{
+	struct device *hostdev = data;
+	struct logic_pio_hwaddr *range;
+	LIST_HEAD(resource_list);
+	struct resource *resources;
+	struct platform_device *pdev;
+	struct resource_entry *rentry;
+	int count, i, ret;
+
+	/*
+	 * Skip PNP0C09 (ACPI EC): the ACPI EC driver enumerates and claims
+	 * this device directly via acpi_bus_scan(); registering a duplicate
+	 * platform_device would cause a probe conflict.
+	 */
+	if (!strcmp(acpi_device_hid(child), "PNP0C09"))
+		return 0;
+
+	dev_info(hostdev, "enumerating ACPI child %s\n",
+		 acpi_device_hid(child));
+
+	range = find_io_range_by_fwnode(acpi_fwnode_handle(ACPI_COMPANION(hostdev)));
+	if (!range)
+		return -ENODEV;
+
+	count = acpi_dev_get_resources(child, &resource_list, NULL, NULL);
+	if (count <= 0)
+		return count ? count : -EIO;
+
+	resources = devm_kcalloc(hostdev, count, sizeof(*resources), GFP_KERNEL);
+	if (!resources) {
+		acpi_dev_free_resource_list(&resource_list);
+		return -ENOMEM;
+	}
+
+	count = 0;
+	list_for_each_entry(rentry, &resource_list, node)
+		resources[count++] = *rentry->res;
+	acpi_dev_free_resource_list(&resource_list);
+
+	/* Translate IO ports from hw addresses to logic_pio logical addresses. */
+	for (i = 0; i < count; i++) {
+		unsigned long sys_port;
+		resource_size_t len;
+
+		if (!(resources[i].flags & IORESOURCE_IO))
+			continue;
+
+		len = resource_size(&resources[i]);
+		sys_port = logic_pio_trans_hwaddr(
+				acpi_fwnode_handle(ACPI_COMPANION(hostdev)),
+				resources[i].start, len);
+		if (sys_port == ~0UL) {
+			dev_err(hostdev, "IO xlat failed for %pR\n",
+				&resources[i]);
+			return -EFAULT;
+		}
+		resources[i].start = sys_port;
+		resources[i].end   = sys_port + len - 1;
+	}
+
+	/*
+	 * Set the ACPI companion BEFORE platform_device_add(): device_add()
+	 * immediately triggers bus matching, and without a companion the
+	 * ACPI HID is not visible to the bus, so the child driver never probes.
+	 */
+	pdev = platform_device_alloc(acpi_device_hid(child), PLATFORM_DEVID_AUTO);
+	if (!pdev)
+		return -ENOMEM;
+
+	pdev->dev.parent = hostdev;
+
+	ret = platform_device_add_resources(pdev, resources, count);
+	if (ret) {
+		dev_err(hostdev, "failed to add resources for %s: %d\n",
+			acpi_device_hid(child), ret);
+		platform_device_put(pdev);
+		return ret;
+	}
+
+	ACPI_COMPANION_SET(&pdev->dev, child);
+
+	ret = platform_device_add(pdev);
+	if (ret) {
+		dev_err(hostdev, "failed to register child %s: %d\n",
+			acpi_device_hid(child), ret);
+		platform_device_put(pdev);
+		return ret;
+	}
+
+	acpi_device_set_enumerated(child);
+	return 0;
+}
+
+static int spacemit_espi_acpi_probe(struct device *dev)
+{
+	return acpi_dev_for_each_child(ACPI_COMPANION(dev),
+				       spacemit_espi_acpi_add_child, dev);
+}
+#else
+static inline int spacemit_espi_acpi_probe(struct device *dev) { return 0; }
+#endif
 
 static int spacemit_espi_probe(struct platform_device *pdev)
 {
@@ -1969,6 +2193,13 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 				     "failed to map eSPI IO window %pa size=0x%zx\n",
 				     &espi->io_phys, (size_t)espi->io_size);
 
+	if (has_acpi_companion(dev)) {
+		ret = spacemit_espi_register_pio(espi);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to register logic PIO range\n");
+	}
+
 	espi->vw_irq_domain = irq_domain_create_linear(dev_fwnode(dev),
 						       ESPI_VWIRE_IRQ_COUNT,
 						       &spacemit_espi_vw_domain_ops,
@@ -1979,15 +2210,31 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, espi);
 
-	ret = spacemit_espi_enable_clks(dev, espi);
-	if (ret)
-		goto err_remove_domain;
+	if (!has_acpi_companion(dev)) {
+		/*
+		 * OF / DT path: clocks and resets are managed by the framework.
+		 * Enable them here before calling recover() which performs the
+		 * full hardware initialisation sequence.
+		 */
+		ret = spacemit_espi_enable_clks(dev, espi);
+		if (ret)
+			goto err_remove_domain;
 
-	ret = reset_control_deassert(espi->resets);
-	if (ret) {
-		dev_err_probe(dev, ret, "failed to deassert resets\n");
-		goto err_disable_clks;
+		ret = reset_control_deassert(espi->resets);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to deassert resets\n");
+			goto err_disable_clks;
+		}
 	}
+
+	/*
+	 * On the ACPI path this calls the lightweight UEFI-handoff init;
+	 * on the OF path this performs full reset + capability negotiation.
+	 */
+	ret = spacemit_k3_espi_recover(dev);
+	if (ret)
+		dev_warn(dev, "controller init failed, keeping bootloader state: %d\n",
+			 ret);
 
 	ret = spacemit_espi_request_irq(pdev, espi, 0, "main", &espi->irq);
 	if (ret)
@@ -1997,17 +2244,21 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_assert_resets;
 
-	ret = spacemit_k3_espi_recover(dev);
-	if (ret)
-		dev_warn(dev, "controller init failed, keeping bootloader state: %d\n",
-			 ret);
-
-	ret = devm_of_platform_populate(dev);
-	if (ret) {
-		dev_err_probe(dev, ret, "failed to populate child devices\n");
-		goto err_assert_resets;
+	if (dev->of_node) {
+		ret = devm_of_platform_populate(dev);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to populate child devices\n");
+			goto err_assert_resets;
+		}
 	}
 
+	if (has_acpi_companion(dev)) {
+		ret = spacemit_espi_acpi_probe(dev);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to probe ACPI children\n");
+			goto err_assert_resets;
+		}
+	}
 
 	return 0;
 
@@ -2029,6 +2280,8 @@ static void spacemit_espi_remove(struct platform_device *pdev)
 	int i;
 
 	spacemit_espi_vw_stop_s2m_sys_poll(espi);
+	if (espi->io_range)
+		logic_pio_unregister_range(espi->io_range);
 	if (espi->vw_irq_domain) {
 		for (i = 0; i < ESPI_VWIRE_IRQ_COUNT; i++) {
 			unsigned int virq = irq_find_mapping(espi->vw_irq_domain, i);
@@ -2140,13 +2393,22 @@ static const struct of_device_id spacemit_espi_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_espi_of_match);
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id spacemit_espi_acpi_match[] = {
+	{ "SPMT0010" },
+	{}
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_espi_acpi_match);
+#endif
+
 static struct platform_driver spacemit_espi_driver = {
-	.probe = spacemit_espi_probe,
+	.probe  = spacemit_espi_probe,
 	.remove = spacemit_espi_remove,
 	.driver = {
-		.name = "spacemit-k3-espi",
-		.of_match_table = spacemit_espi_of_match,
-		.pm = pm_ptr(&spacemit_espi_pm_ops),
+		.name             = "spacemit-k3-espi",
+		.of_match_table   = spacemit_espi_of_match,
+		.acpi_match_table = ACPI_PTR(spacemit_espi_acpi_match),
+		.pm               = pm_ptr(&spacemit_espi_pm_ops),
 	},
 };
 module_platform_driver(spacemit_espi_driver);
