@@ -15,6 +15,8 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
@@ -289,6 +291,8 @@ struct spacemit_espi {
 	resource_size_t io_size;
 	int irq;
 	int vw_irq;
+	struct irq_domain *vw_irq_domain;
+	raw_spinlock_t vw_irq_lock; /* protects VW_CTL register */
 	u16 io_acpi_data_port;
 	u16 io_acpi_cmd_port;
 	u16 io_kbc_data_port;
@@ -1097,6 +1101,60 @@ static __maybe_unused int spacemit_espi_flash_recv_locked(struct spacemit_espi *
 	return 0;
 }
 
+/*
+ * VW IRQ domain — bridges eSPI SERIRQ lines (0-23) to Linux IRQs.
+ * The hardware ack (RXVW_STS clear) is done in the parent ISR before
+ * generic_handle_domain_irq() is called, so the irq_chip ack is a no-op.
+ */
+static void spacemit_espi_vw_irq_mask(struct irq_data *d)
+{
+	struct spacemit_espi *espi = irq_data_get_irq_chip_data(d);
+	unsigned long flags;
+	u32 val;
+
+	raw_spin_lock_irqsave(&espi->vw_irq_lock, flags);
+	val = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	val |= ESPI_VW_CTL_IRQ_MASK(d->hwirq);
+	writel(val, espi->regs + ESPI_SLAVE0_VW_CTL);
+	raw_spin_unlock_irqrestore(&espi->vw_irq_lock, flags);
+}
+
+static void spacemit_espi_vw_irq_unmask(struct irq_data *d)
+{
+	struct spacemit_espi *espi = irq_data_get_irq_chip_data(d);
+	unsigned long flags;
+	u32 val;
+
+	raw_spin_lock_irqsave(&espi->vw_irq_lock, flags);
+	val = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
+	val &= ~ESPI_VW_CTL_IRQ_MASK(d->hwirq);
+	writel(val, espi->regs + ESPI_SLAVE0_VW_CTL);
+	raw_spin_unlock_irqrestore(&espi->vw_irq_lock, flags);
+}
+
+static struct irq_chip spacemit_espi_vw_irq_chip = {
+	.name		= "eSPI-VW",
+	.irq_mask	= spacemit_espi_vw_irq_mask,
+	.irq_unmask	= spacemit_espi_vw_irq_unmask,
+	.flags		= IRQCHIP_SKIP_SET_WAKE,
+};
+
+static int spacemit_espi_vw_domain_map(struct irq_domain *d,
+				       unsigned int virq,
+				       irq_hw_number_t hw)
+{
+	irq_set_chip_and_handler(virq, &spacemit_espi_vw_irq_chip,
+				 handle_simple_irq);
+	irq_set_chip_data(virq, d->host_data);
+	irq_set_noprobe(virq);
+	return 0;
+}
+
+static const struct irq_domain_ops spacemit_espi_vw_domain_ops = {
+	.map	= spacemit_espi_vw_domain_map,
+	.xlate	= irq_domain_xlate_onecell,
+};
+
 /* Forward declarations: VW runtime helpers used by the IRQ handler and
  * controller init path below, defined in the Virtual Wire core section. */
 static const char *spacemit_espi_vw_asserted_str(bool level, bool active_low);
@@ -1278,16 +1336,16 @@ static void spacemit_espi_s2m_sys_poll_work(struct work_struct *work)
 }
 
 static u32 spacemit_espi_irq_log_vw(struct spacemit_espi *espi,
-				    int linux_irq, u32 int_sts)
+				    int linux_irq, u32 int_sts,
+				    u32 rxvw_sts)
 {
-	u32 rxvw_sts = readl(espi->regs + ESPI_SLAVE0_RXVW_STS);
 	u32 rxvw = readl(espi->regs + ESPI_SLAVE0_RXVW);
 	u32 rxvw_data = readl(espi->regs + ESPI_SLAVE0_RXVW_DATA);
 	u32 rxvw_index = readl(espi->regs + ESPI_SLAVE0_RXVW_INDEX);
 	u32 vw_ctl = readl(espi->regs + ESPI_SLAVE0_VW_CTL);
 	u32 vw_polarity = readl(espi->regs + ESPI_SLAVE0_VW_POLARITY);
 	u32 int_ack = int_sts & ESPI_VW_RX_INT;
-	int i, group, wire;
+	int group, wire;
 
 	if (rxvw_sts)
 		writel(rxvw_sts, espi->regs + ESPI_SLAVE0_RXVW_STS);
@@ -1300,14 +1358,21 @@ static u32 spacemit_espi_irq_log_vw(struct spacemit_espi *espi,
 		spacemit_espi_vw_arm_s2m_sys_poll(espi);
 	}
 
-	for (i = 0; i < ESPI_VWIRE_IRQ_COUNT; i++) {
-		if (!(rxvw_sts & BIT(i)))
-			continue;
+	{
+		u32 irq_sts = rxvw_sts & ESPI_RXVW_IRQ_STS_MASK;
 
-		dev_dbg(espi->dev,
-			 "[eSPI][Host][INTR][VW][IRQ] host_irq=%d pending=1 polarity=%s mask=%d linux_irq=%d\n",
-			 i, spacemit_espi_vw_level_str(vw_polarity & BIT(i)),
-			 !!(vw_ctl & ESPI_VW_CTL_IRQ_MASK(i)), linux_irq);
+		while (irq_sts) {
+			int hw = __ffs(irq_sts);
+
+			irq_sts &= irq_sts - 1;
+			dev_dbg(espi->dev,
+				"[eSPI][Host][INTR][VW][IRQ] hw_irq=%d polarity=%s mask=%d\n",
+				hw, spacemit_espi_vw_level_str(vw_polarity & BIT(hw)),
+				!!(vw_ctl & ESPI_VW_CTL_IRQ_MASK(hw)));
+
+			if (espi->vw_irq_domain)
+				generic_handle_domain_irq(espi->vw_irq_domain, hw);
+		}
 	}
 
 	for (group = 0; group < 4; group++) {
@@ -1370,7 +1435,8 @@ static irqreturn_t spacemit_espi_irq(int irq, void *dev_id)
 			 readl(espi->regs + ESPI_SLAVE0_RXVW), irq);
 
 	if (log_vw)
-		vw_ack = spacemit_espi_irq_log_vw(espi, irq, status);
+		vw_ack = spacemit_espi_irq_log_vw(espi, irq, status,
+						  rxvw_sts);
 
 	if (status & ESPI_RXOOB_INT)
 		dev_dbg(espi->dev,
@@ -1852,6 +1918,7 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 	espi->io_kbc_cmd_port = SPACEMIT_ESPI_IO_KBC_CMD_PORT_DEFAULT;
 	mutex_init(&espi->lock);
 	spin_lock_init(&espi->s2m_sys_lock);
+	raw_spin_lock_init(&espi->vw_irq_lock);
 	INIT_DELAYED_WORK(&espi->s2m_sys_poll_work,
 			  spacemit_espi_s2m_sys_poll_work);
 
@@ -1891,11 +1958,19 @@ static int spacemit_espi_probe(struct platform_device *pdev)
 				     "failed to map eSPI IO window %pa size=0x%zx\n",
 				     &espi->io_phys, (size_t)espi->io_size);
 
+	espi->vw_irq_domain = irq_domain_create_linear(dev_fwnode(dev),
+						       ESPI_VWIRE_IRQ_COUNT,
+						       &spacemit_espi_vw_domain_ops,
+						       espi);
+	if (!espi->vw_irq_domain)
+		return dev_err_probe(dev, -ENOMEM,
+				     "failed to create VW IRQ domain\n");
+
 	platform_set_drvdata(pdev, espi);
 
 	ret = spacemit_espi_enable_clks(dev, espi);
 	if (ret)
-		return ret;
+		goto err_remove_domain;
 
 	ret = reset_control_deassert(espi->resets);
 	if (ret) {
@@ -1929,17 +2004,58 @@ err_assert_resets:
 	reset_control_assert(espi->resets);
 err_disable_clks:
 	spacemit_espi_disable_clks(espi);
+err_remove_domain:
+	if (espi->vw_irq_domain) {
+		irq_domain_remove(espi->vw_irq_domain);
+		espi->vw_irq_domain = NULL;
+	}
 	return ret;
 }
 
 static void spacemit_espi_remove(struct platform_device *pdev)
 {
 	struct spacemit_espi *espi = platform_get_drvdata(pdev);
+	int i;
 
 	spacemit_espi_vw_stop_s2m_sys_poll(espi);
+	if (espi->vw_irq_domain) {
+		for (i = 0; i < ESPI_VWIRE_IRQ_COUNT; i++) {
+			unsigned int virq = irq_find_mapping(espi->vw_irq_domain, i);
+
+			if (virq)
+				irq_dispose_mapping(virq);
+		}
+		irq_domain_remove(espi->vw_irq_domain);
+		espi->vw_irq_domain = NULL;
+	}
 	reset_control_assert(espi->resets);
 	spacemit_espi_disable_clks(espi);
 }
+
+/**
+ * spacemit_k3_espi_get_vw_irq - Map a VW SERIRQ hardware line to a Linux IRQ.
+ * @espi_dev: The eSPI host platform_device's &struct device.
+ * @hw_irq:   VW IRQ hardware number (SERIRQ 0-23; 1 = KBC OBF, 12 = AUX).
+ *
+ * Returns a valid Linux IRQ number (>= 1) or a negative error code.
+ * The mapping is created on first call and cached; idempotent thereafter.
+ */
+int spacemit_k3_espi_get_vw_irq(struct device *espi_dev, unsigned int hw_irq)
+{
+	struct spacemit_espi *espi = dev_get_drvdata(espi_dev);
+	int virq;
+
+	if (!espi)
+		return -ENODEV;
+	if (!espi->vw_irq_domain)
+		return -EPROBE_DEFER;
+	if (hw_irq >= ESPI_VWIRE_IRQ_COUNT)
+		return -EINVAL;
+
+	virq = irq_create_mapping(espi->vw_irq_domain, hw_irq);
+	return virq > 0 ? virq : -ENXIO;
+}
+EXPORT_SYMBOL_GPL(spacemit_k3_espi_get_vw_irq);
 
 #ifdef CONFIG_PM_SLEEP
 static int spacemit_espi_suspend_noirq(struct device *dev)
