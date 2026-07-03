@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/acpi.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -318,18 +319,50 @@ static struct clk *spacemit_i2c_register_scl_clk(struct spacemit_i2c_dev *i2c,
 	struct clk_init_data init = {};
 	char name[32];
 
+	if (!parent)
+		return ERR_PTR(-EINVAL);
+
 	snprintf(name, sizeof(name), "%s_scl_clk", dev_name(i2c->dev));
 
 	init.name = name;
 	init.ops = &spacemit_i2c_clk_ops;
-	init.parent_data = (struct clk_parent_data[]) {
-		{ .fw_name = "func" },
+	init.parent_hws = (const struct clk_hw *[]) {
+		__clk_get_hw(parent),
 	};
 	init.num_parents = 1;
 
 	i2c->scl_clk_hw.init = &init;
 
 	return devm_clk_register(i2c->dev, &i2c->scl_clk_hw);
+}
+
+static struct clk *spacemit_i2c_get_func_clk(struct spacemit_i2c_dev *i2c)
+{
+	struct device *dev = i2c->dev;
+	struct clk_hw *hw;
+	struct clk *clk;
+	char name[32];
+	u32 rate;
+	int ret;
+
+	clk = devm_clk_get_optional(dev, "func");
+	if (IS_ERR(clk) || clk)
+		return clk;
+
+	if (!has_acpi_companion(dev))
+		return ERR_PTR(-ENOENT);
+
+	ret = device_property_read_u32(dev, "spacemit,func-clock-frequency",
+				       &rate);
+	if (ret)
+		return ERR_PTR(ret);
+
+	snprintf(name, sizeof(name), "%s_func_clk", dev_name(dev));
+	hw = devm_clk_hw_register_fixed_rate(dev, name, NULL, 0, rate);
+	if (IS_ERR(hw))
+		return ERR_CAST(hw);
+
+	return devm_clk_hw_get_clk(dev, hw, "func");
 }
 
 static void spacemit_i2c_reset(struct spacemit_i2c_dev *i2c)
@@ -911,7 +944,6 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 {
 	struct clk *clk;
 	struct device *dev = &pdev->dev;
-	struct device_node *of_node = pdev->dev.of_node;
 	struct spacemit_i2c_dev *i2c;
 	int ret;
 
@@ -920,12 +952,13 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	i2c->dev = &pdev->dev;
+	i2c->adapt.nr = pdev->id;
 
-	ret = of_property_read_u32(of_node, "clock-frequency", &i2c->clock_freq);
-	if (ret && ret != -EINVAL)
-		dev_warn(dev, "failed to read clock-frequency property: %d\n", ret);
+	i2c->clock_freq = i2c_acpi_find_bus_speed(dev);
+	if (!i2c->clock_freq)
+		device_property_read_u32(dev, "clock-frequency", &i2c->clock_freq);
 
-	i2c->sda_glitch_nofix = of_property_read_bool(of_node, "spacemit,sda-glitch-nofix");
+	i2c->sda_glitch_nofix = device_property_read_bool(dev, "spacemit,sda-glitch-nofix");
 
 	i2c->dev = &pdev->dev;
 	/* For now, this driver doesn't support high-speed. */
@@ -953,7 +986,7 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request irq");
 
-	clk = devm_clk_get(dev, "func");
+	clk = spacemit_i2c_get_func_clk(i2c);
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk), "failed to get func clock");
 
@@ -961,10 +994,10 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 
 	i2c->scl_clk = spacemit_i2c_register_scl_clk(i2c, clk);
 	if (IS_ERR(i2c->scl_clk))
-		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->scl_clk),
+		return dev_err_probe(dev, PTR_ERR(i2c->scl_clk),
 				     "failed to register scl clock\n");
 
-	clk = devm_clk_get(dev, "bus");
+	clk = devm_clk_get_optional(dev, "bus");
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk), "failed to get bus clock");
 
@@ -992,7 +1025,7 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 	ret = clk_set_rate(i2c->scl_clk, i2c->clock_freq);
 	if (ret) {
 		spacemit_i2c_disable_unprepare_clks(i2c);
-		return dev_err_probe(&pdev->dev, ret, "failed to set rate for SCL clock");
+		return dev_err_probe(dev, ret, "failed to set rate for SCL clock");
 	}
 
 	spacemit_i2c_reset(i2c);
@@ -1001,9 +1034,9 @@ static int spacemit_i2c_probe(struct platform_device *pdev)
 	i2c->adapt.owner = THIS_MODULE;
 	i2c->adapt.algo = &spacemit_i2c_algo;
 	i2c->adapt.dev.parent = i2c->dev;
-	i2c->adapt.nr = pdev->id;
 
-	i2c->adapt.dev.of_node = of_node;
+	i2c->adapt.dev.of_node = dev->of_node;
+	ACPI_COMPANION_SET(&i2c->adapt.dev, ACPI_COMPANION(dev));
 
 	strscpy(i2c->adapt.name, "spacemit-i2c-adapter", sizeof(i2c->adapt.name));
 
@@ -1046,12 +1079,21 @@ static const struct of_device_id spacemit_i2c_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_i2c_of_match);
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id spacemit_i2c_acpi_match[] = {
+	{ "SPMT0002" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_i2c_acpi_match);
+#endif
+
 static struct platform_driver spacemit_i2c_driver = {
 	.probe = spacemit_i2c_probe,
 	.remove = spacemit_i2c_remove,
 	.driver = {
 		.name = "i2c-k1",
 		.of_match_table = spacemit_i2c_of_match,
+		.acpi_match_table = ACPI_PTR(spacemit_i2c_acpi_match),
 	},
 };
 module_platform_driver(spacemit_i2c_driver);
