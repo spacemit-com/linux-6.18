@@ -16,6 +16,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/acpi.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/pinctrl/consumer.h>
@@ -123,6 +125,7 @@ struct spacemit_sdhci_host {
 
 	struct rx_tuning rxtuning;
 	u8 phy_driver_sel;
+	bool is_acpi;
 
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_default;
@@ -393,6 +396,21 @@ static inline int spacemit_sdhci_get_clocks(struct device *dev,
 	struct spacemit_sdhci_host *sdhst = sdhci_pltfm_priv(pltfm_host);
 	int ret;
 
+	/* ACPI path: clocks already initialized by firmware */
+	if (sdhst->is_acpi) {
+		/*
+		 * get_max_clock() falls back to pltfm_host->clock, which is
+		 * populated from the "clock-frequency" property. Fail the probe
+		 * if the ACPI tables did not provide it, as clock negotiation
+		 * would fail.
+		 */
+		if (!pltfm_host->clock) {
+			dev_err(dev, "ACPI: missing clock-frequency, cannot probe\n");
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	sdhst->clk_core = devm_clk_get_enabled(dev, "core");
 	if (IS_ERR(sdhst->clk_core))
 		return PTR_ERR(sdhst->clk_core);
@@ -596,9 +614,15 @@ static const struct of_device_id spacemit_sdhci_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_sdhci_of_match);
 
-static void spacemit_sdhci_get_of_property(struct platform_device *pdev, struct sdhci_host *host)
+static const struct acpi_device_id spacemit_sdhci_acpi_ids[] = {
+	{ "SPMT0009", (kernel_ulong_t)&spacemit_sdhci_k3_pdata },
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_sdhci_acpi_ids);
+
+static void spacemit_sdhci_get_property(struct platform_device *pdev, struct sdhci_host *host)
 {
-	struct device_node *node = pdev->dev.of_node;
+	struct device *dev = &pdev->dev;
 	struct spacemit_sdhci_host *sdhst = sdhci_pltfm_priv(sdhci_priv(host));
 	u32 property;
 
@@ -606,30 +630,36 @@ static void spacemit_sdhci_get_of_property(struct platform_device *pdev, struct 
 	sdhst->rxtuning.tx_dline_reg = TX_TUNING_DLINE_REG;
 
 	/* read rx tuning window limit */
-	if (!of_property_read_u32(node, "spacemit,rx_tuning_limit", &property))
+	if (!device_property_read_u32(dev, "spacemit,rx_tuning_limit", &property))
 		sdhst->rxtuning.window_limit = (u8)property;
 	else
 		sdhst->rxtuning.window_limit = RX_TUNING_WINDOW_THRESHOLD;
 
 	/* read rx tuning window type */
-	if (!of_property_read_u32(node, "spacemit,rx_tuning_type", &property))
+	if (!device_property_read_u32(dev, "spacemit,rx_tuning_type", &property))
 		sdhst->rxtuning.window_type = (u8)property;
 	else
 		sdhst->rxtuning.window_type = MIDDLE_WINDOW;
 
 	/* read tx delaycode */
-	if (!of_property_read_u32(node, "spacemit,tx_delaycode", &property))
+	if (!device_property_read_u32(dev, "spacemit,tx_delaycode", &property))
 		sdhst->rxtuning.tx_delaycode = (u8)property;
 	else
 		sdhst->rxtuning.tx_delaycode = TX_TUNING_DELAYCODE;
 
 	/* phy driver select */
-	if (!of_property_read_u32(node, "spacemit,phy_driver_sel", &property))
+	if (!device_property_read_u32(dev, "spacemit,phy_driver_sel", &property))
 		sdhst->phy_driver_sel = (u8)property;
 	else
 		sdhst->phy_driver_sel = PHY_DRIVE_SEL_DEFAULT;
 
-	sdhst->pinctrl = devm_pinctrl_get(&pdev->dev);
+	/* pinctrl only available on DT path */
+	if (sdhst->is_acpi) {
+		sdhst->pinctrl = NULL;
+		return;
+	}
+
+	sdhst->pinctrl = devm_pinctrl_get(dev);
 	if (!IS_ERR(sdhst->pinctrl)) {
 		sdhst->pins_default = pinctrl_lookup_state(sdhst->pinctrl,
 							   "default");
@@ -696,7 +726,7 @@ static int spacemit_sdhci_probe(struct platform_device *pdev)
 	struct mmc_host_ops *mops;
 	int i, ret;
 
-	data = of_device_get_match_data(&pdev->dev);
+	data = device_get_match_data(&pdev->dev);
 	if (!data) {
 		dev_err(dev, "no sdhci spacemit data\n");
 		return -EINVAL;
@@ -706,12 +736,16 @@ static int spacemit_sdhci_probe(struct platform_device *pdev)
 	if (IS_ERR(host))
 		return PTR_ERR(host);
 
+	pltfm_host = sdhci_priv(host);
+	sdhst = sdhci_pltfm_priv(pltfm_host);
+	sdhst->is_acpi = has_acpi_companion(dev);
+
 	ret = mmc_of_parse(host->mmc);
 	if (ret)
 		return ret;
 
-	sdhci_get_of_property(pdev);
-	spacemit_sdhci_get_of_property(pdev, host);
+	sdhci_get_property(pdev);
+	spacemit_sdhci_get_property(pdev, host);
 
 	mops = &host->mmc_host_ops;
 	if (!(host->mmc->caps2 & MMC_CAP2_NO_MMC)) {
@@ -728,12 +762,10 @@ static int spacemit_sdhci_probe(struct platform_device *pdev)
 
 	host->mmc->caps |= MMC_CAP_NEED_RSP_BUSY;
 
-	pltfm_host = sdhci_priv(host);
 	ret = spacemit_sdhci_get_clocks(dev, pltfm_host);
 	if (ret)
 		return ret;
 
-	sdhst = sdhci_pltfm_priv(pltfm_host);
 	sdhst->reset = devm_reset_control_array_get_optional_shared(dev);
 	if (IS_ERR(sdhst->reset)) {
 		dev_err(dev, "failed to get reset control\n");
@@ -756,7 +788,7 @@ static int spacemit_sdhci_probe(struct platform_device *pdev)
 		goto err_add_host;
 
 	if (!(host->mmc->caps2 & MMC_CAP2_NO_SDIO)) {
-		dev_notice(dev, "sdio host: 0x%p\n", host);
+		dev_dbg(dev, "registering as sdio host\n");
 		sdio_host = host;
 	}
 
@@ -798,6 +830,9 @@ static void spacemit_sdhci_remove(struct platform_device *pdev)
 			device_remove_file(&pdev->dev, &spacemit_sysfs_files[i]);
 	}
 
+	if (sdio_host == host)
+		sdio_host = NULL;
+
 	sdhci_remove_host(host, 1);
 	reset_control_assert(sdhst->reset);
 }
@@ -810,10 +845,15 @@ static int spacemit_sdhci_runtime_suspend(struct device *dev)
 
 	sdhci_runtime_suspend_host(host);
 
+	/* PHY is MMIO, gate it on both DT and ACPI paths */
 	spin_lock_irqsave(&host->lock, flags);
 	if (!(host->mmc->caps2 & MMC_CAP2_NO_MMC))
 		spacemit_sdhci_clrbits(host, SDHC_PHY_FUNC_EN, SPACEMIT_SDHC_PHY_CTRL_REG);
 	spin_unlock_irqrestore(&host->lock, flags);
+
+	/* ACPI path: clocks managed by firmware, skip */
+	if (sdhst->is_acpi)
+		return 0;
 
 	clk_disable_unprepare(sdhst->clk_io);
 	clk_disable_unprepare(sdhst->clk_core);
@@ -828,17 +868,20 @@ static int spacemit_sdhci_runtime_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
-	ret = clk_prepare_enable(sdhst->clk_io);
-	if (ret) {
-		dev_err(dev, "failed to enable clk_io: %d\n", ret);
-		return ret;
-	}
+	/* ACPI path: clocks managed by firmware, skip */
+	if (!sdhst->is_acpi) {
+		ret = clk_prepare_enable(sdhst->clk_io);
+		if (ret) {
+			dev_err(dev, "failed to enable clk_io: %d\n", ret);
+			return ret;
+		}
 
-	ret = clk_prepare_enable(sdhst->clk_core);
-	if (ret) {
-		dev_err(dev, "failed to enable clk_core: %d\n", ret);
-		clk_disable_unprepare(sdhst->clk_io);
-		return ret;
+		ret = clk_prepare_enable(sdhst->clk_core);
+		if (ret) {
+			dev_err(dev, "failed to enable clk_core: %d\n", ret);
+			clk_disable_unprepare(sdhst->clk_io);
+			return ret;
+		}
 	}
 
 	spin_lock_irqsave(&host->lock, flags);
@@ -860,7 +903,8 @@ static struct platform_driver spacemit_sdhci_driver = {
 	.driver		= {
 		.name	= "sdhci-spacemit",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
-		.of_match_table = spacemit_sdhci_of_match,
+		.of_match_table	= spacemit_sdhci_of_match,
+		.acpi_match_table = ACPI_PTR(spacemit_sdhci_acpi_ids),
 		.pm	= pm_ptr(&sdhci_spacemit_dev_pm_ops),
 	},
 	.probe		= spacemit_sdhci_probe,
