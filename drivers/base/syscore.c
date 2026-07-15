@@ -27,6 +27,23 @@ void register_syscore(struct syscore *syscore)
 EXPORT_SYMBOL_GPL(register_syscore);
 
 /**
+ * register_syscore_first - Register system core operations to run last
+ *                          on suspend and first on resume.
+ * @syscore: System core operations to register.
+ *
+ * Inserts at the head of the list. syscore_suspend() iterates in reverse,
+ * so head entries run last on suspend; syscore_resume() iterates forward,
+ * so head entries run first on resume.
+ */
+void register_syscore_first(struct syscore *syscore)
+{
+	mutex_lock(&syscore_lock);
+	list_add(&syscore->node, &syscore_list);
+	mutex_unlock(&syscore_lock);
+}
+EXPORT_SYMBOL_GPL(register_syscore_first);
+
+/**
  * unregister_syscore - Unregister a set of system core operations.
  * @syscore: System core operations to unregister.
  */
