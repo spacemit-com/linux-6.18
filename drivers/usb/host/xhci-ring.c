@@ -1988,6 +1988,25 @@ static void xhci_cavium_reset_phy_quirk(struct xhci_hcd *xhci)
 	} while (!(pll_lock_check & 0x1) && --retry_count);
 }
 
+/*
+ * Quirk handler for the SpacemiT K3 USB2 PHY.
+ * The PHY latches a "host disconnect" status on every HS disconnect that
+ * must be cleared, or the next connect on that root-hub port misbehaves.
+ *
+ * Clear the latch bit through the disconnect-clear register described by
+ * ACPI _DSD when a USB2 root-hub port reports a disconnect edge.
+ */
+static void xhci_spacemit_clear_disconnect(struct xhci_hcd *xhci)
+{
+	if (!xhci->disc_clr_reg)
+		return;
+
+	writel(readl(xhci->disc_clr_reg) | BIT(xhci->disc_clr_bit),
+	       xhci->disc_clr_reg);
+	xhci_dbg(xhci, "Spacemit: cleared USB2 PHY disconnect latch bit %d\n",
+		 xhci->disc_clr_bit);
+}
+
 static void handle_port_status(struct xhci_hcd *xhci, union xhci_trb *event)
 {
 	struct xhci_virt_device *vdev = NULL;
@@ -2137,6 +2156,9 @@ static void handle_port_status(struct xhci_hcd *xhci, union xhci_trb *event)
 		if ((xhci->quirks & XHCI_RESET_PLL_ON_DISCONNECT) &&
 		    (portsc & PORT_CSC) && !(portsc & PORT_CONNECT))
 			xhci_cavium_reset_phy_quirk(xhci);
+		if ((xhci->quirks & XHCI_SPACEMIT_CLEAR_DISC) &&
+		    (portsc & PORT_CSC) && !(portsc & PORT_CONNECT))
+			xhci_spacemit_clear_disconnect(xhci);
 	}
 
 cleanup:
