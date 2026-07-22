@@ -164,6 +164,10 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 	int			irq;
 	struct xhci_plat_priv	*priv = NULL;
 	const struct of_device_id *of_match;
+#if CONFIG_SOC_SPACEMIT
+	u64			disc_clr_reg;
+	u32			disc_clr_bit;
+#endif
 
 	if (usb_disabled())
 		return -ENODEV;
@@ -280,6 +284,19 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 #if CONFIG_SOC_SPACEMIT
 		if (device_property_read_bool(tmpdev, "reset-on-resume"))
 			xhci->quirks |= XHCI_RESET_ON_RESUME;
+
+		if (!device_property_read_u64(tmpdev, "spacemit,usb2-disc-clear-reg",
+					      &disc_clr_reg) &&
+		    !device_property_read_u32(tmpdev, "spacemit,usb2-disc-clear-bit",
+					      &disc_clr_bit) &&
+		    disc_clr_bit < 32) {
+			xhci->disc_clr_reg = devm_ioremap(&pdev->dev, disc_clr_reg,
+							  sizeof(u32));
+			if (xhci->disc_clr_reg) {
+				xhci->disc_clr_bit = disc_clr_bit;
+				xhci->quirks |= XHCI_SPACEMIT_CLEAR_DISC;
+			}
+		}
 #endif
 
 		device_property_read_u32(tmpdev, "imod-interval-ns",
