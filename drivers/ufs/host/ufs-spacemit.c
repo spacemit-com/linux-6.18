@@ -760,7 +760,7 @@ static int ufs_spacemit_platform_init(struct platform_device *pdev)
 		}
 	}
 
-	rst = reset_control_get_exclusive(dev, "ufs-aclk-rst");
+	rst = reset_control_get_optional_exclusive(dev, "ufs-aclk-rst");
 	if (IS_ERR(rst)) {
 		dev_err_probe(dev, PTR_ERR(rst),
 			      "Failed to get required reset control\n");
@@ -780,17 +780,12 @@ static int ufs_spacemit_platform_init(struct platform_device *pdev)
 	}
 	reset_control_put(rst);
 
-	if (!ufs_aclk)
-		return 0;
-
 	rate = 0;
-	if (dev->of_node &&
-	    !of_property_read_u32(dev->of_node, "clock-freq", &clock_freq) &&
+	if (!device_property_read_u32(dev, "clock-freq", &clock_freq) &&
 	    clock_freq)
 		rate = clock_freq;
-	else if (dev->of_node &&
-		 !of_property_read_u32_array(dev->of_node, "freq-table-hz",
-					     freq_table, ARRAY_SIZE(freq_table)) &&
+	else if (!device_property_read_u32_array(dev, "freq-table-hz",
+						freq_table, ARRAY_SIZE(freq_table)) &&
 		 freq_table[0])
 		rate = freq_table[0];
 
@@ -798,6 +793,9 @@ static int ufs_spacemit_platform_init(struct platform_device *pdev)
 		rate = clk_get_rate(ufs_aclk);
 
 	spacemit_clock_freq = rate;
+
+	if (!ufs_aclk)
+		return 0;
 
 	ret = clk_set_rate(ufs_aclk, rate);
 	if (ret) {
@@ -830,7 +828,7 @@ static int ufs_spacemit_init(struct ufs_hba *hba)
 		goto out;
 	}
 
-	host->rst = devm_reset_control_get_exclusive(dev, "ufs-aclk-rst");
+	host->rst = devm_reset_control_get_optional_exclusive(dev, "ufs-aclk-rst");
 	if (IS_ERR(host->rst)) {
 		err = PTR_ERR(host->rst);
 		dev_err_probe(dev, err, "Failed to get required reset control\n");
@@ -1230,13 +1228,12 @@ MODULE_DEVICE_TABLE(of, ufs_spacemit_of_match);
 static int ufs_spacemit_probe(struct platform_device *pdev)
 {
 	int err;
-	const struct of_device_id *of_id;
 	struct ufs_hba_variant_ops *vops;
 	struct device *dev = &pdev->dev;
 
-	of_id = of_match_node(ufs_spacemit_of_match, dev->of_node);
-	if (!of_id) {
-		dev_err(dev, "ufs: no matching of_node found\n");
+	vops = (struct ufs_hba_variant_ops *)device_get_match_data(dev);
+	if (!vops) {
+		dev_err(dev, "ufs: no matching device data found\n");
 		return -ENODEV;
 	}
 
@@ -1244,7 +1241,6 @@ static int ufs_spacemit_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	vops = (struct ufs_hba_variant_ops *)of_id->data;
 	err = ufshcd_pltfrm_init(pdev, vops);
 	if (err) {
 		dev_err(dev, "ufs: ufshcd_pltfrm_init() failed %d\n", err);
