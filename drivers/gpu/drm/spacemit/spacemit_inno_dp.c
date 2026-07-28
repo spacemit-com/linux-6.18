@@ -4,6 +4,7 @@
  *
  */
 
+#include <linux/acpi.h>
 #include <linux/of.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -15,6 +16,7 @@
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
+#include <linux/property.h>
 #include <linux/backlight.h>
 #include <drm/drm_of.h>
 #include <drm/drm_device.h>
@@ -2196,18 +2198,27 @@ static void soc_dp_encoder_enable(struct drm_encoder *encoder)
 
 	mutex_lock(&dp->mode_lock);
 
-	if (dp->use_ext_pixel_clock && dp->pxclk) {
-		set_clk_val = adjusted_mode->clock * 1000;
-		if (set_clk_val) {
-			set_clk_val = clk_round_rate(dp->pxclk, set_clk_val);
-			clk_val = clk_get_rate(dp->pxclk);
-			if(clk_val != set_clk_val){
-				clk_set_rate(dp->pxclk, set_clk_val);
-				DRM_INFO("set dp pxclk=%lld\n", set_clk_val);
+	if (dp->use_ext_pixel_clock) {
+		if (dp->pxclk) {
+			set_clk_val = adjusted_mode->clock * 1000;
+			if (set_clk_val) {
+				set_clk_val = clk_round_rate(dp->pxclk, set_clk_val);
+				clk_val = clk_get_rate(dp->pxclk);
+				if (clk_val != set_clk_val) {
+					clk_set_rate(dp->pxclk, set_clk_val);
+					DRM_INFO("set dp pxclk=%lld\n", set_clk_val);
+				}
 			}
+			clk_val = clk_get_rate(dp->pxclk);
+			dp->pixel_clock = clk_val / 1000;
+		} else {
+			/*
+			 * ACPI has no CCF handle for pxclk. Use the requested
+			 * mode rate for link calculations; firmware must configure
+			 * the hardware clock to the same rate.
+			 */
+			dp->pixel_clock = adjusted_mode->clock;
 		}
-		clk_val = clk_get_rate(dp->pxclk);
-		dp->pixel_clock = clk_val / 1000;
 	}
 
 	/* use DP pixel clock */
@@ -2493,11 +2504,14 @@ static int soc_dp_resource_init(struct soc_dp_dev *dp, struct platform_device *p
 	uint32_t dp_id, edp_id;
 	int ret;
 
-	if (of_property_read_u32(pdev->dev.of_node, "dp-id", &dp_id))
+	if (device_property_read_u32(dev, "dp-id", &dp_id))
 		dp_id = -1;
 
-	if (of_property_read_u32(pdev->dev.of_node, "edp-id", &edp_id))
+	if (device_property_read_u32(dev, "edp-id", &edp_id))
 		edp_id = -1;
+	if (!dev->of_node && dp_id != 1)
+		return dev_err_probe(dev, -EINVAL,
+				     "unsupported ACPI dp-id %u\n", dp_id);
 
 #ifndef CONFIG_SOC_DP_DRIVER_QEMU
 	dp->regs = devm_platform_ioremap_resource(pdev, 0);
@@ -2540,32 +2554,40 @@ static int soc_dp_resource_init(struct soc_dp_dev *dp, struct platform_device *p
 	} else
 		dp->dpu_id = 1;
 
-	dp->apmu = syscon_regmap_lookup_by_phandle(pdev->dev.of_node, "spacemit,apmu");
-	if (IS_ERR(dp->apmu)) {
-		dev_err(dev, "Failed to lookup APMU\n");
-		return PTR_ERR(dp->apmu);
-	}
-
 	/* use external pixel clock */
 	dp->use_ext_pixel_clock = true;
 
-	/* use DP pixel clock */
-	if (dp->dpu_id == 0 ) {
-		ret = regmap_update_bits(dp->apmu, SOC_DP_APMU_CLK_CTRL,
-					 BIT(2), BIT(2));
-		if (ret) {
-			dev_err(dev, "Failed to select dp0 internal pixel clock mux: %d\n", ret);
-			return ret;
+	/* ACPI leaves the APMU clock mux configured by firmware. */
+	if (dev->of_node) {
+		dp->apmu = syscon_regmap_lookup_by_phandle(dev->of_node,
+							   "spacemit,apmu");
+		if (IS_ERR(dp->apmu)) {
+			dev_err(dev, "Failed to lookup APMU\n");
+			return PTR_ERR(dp->apmu);
 		}
-		dp->use_ext_pixel_clock = false;
-	} else if (dp->dpu_id == 1) {
-		ret = regmap_update_bits(dp->apmu, SOC_DP_APMU_CLK_CTRL,
-					 BIT(18), BIT(18));
-		if (ret) {
-			dev_err(dev, "Failed to select dp1 internal pixel clock mux: %d\n", ret);
-			return ret;
+
+		/* use DP pixel clock */
+		if (dp->dpu_id == 0) {
+			ret = regmap_update_bits(dp->apmu, SOC_DP_APMU_CLK_CTRL,
+						 BIT(2), BIT(2));
+			if (ret) {
+				dev_err(dev,
+					"Failed to select dp0 internal pixel clock mux: %d\n",
+					ret);
+				return ret;
+			}
+			dp->use_ext_pixel_clock = false;
+		} else if (dp->dpu_id == 1) {
+			ret = regmap_update_bits(dp->apmu, SOC_DP_APMU_CLK_CTRL,
+						 BIT(18), BIT(18));
+			if (ret) {
+				dev_err(dev,
+					"Failed to select dp1 internal pixel clock mux: %d\n",
+					ret);
+				return ret;
+			}
+			dp->use_ext_pixel_clock = false;
 		}
-		dp->use_ext_pixel_clock = false;
 	}
 
 #if HOT_PLUG_THREAD_ENABLED
@@ -2789,15 +2811,22 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 		DRM_INFO("Failed to found reset\n");
 	}
 
-	dp->pxclk = of_clk_get_by_name(dev->of_node, "pxclk");
-	if (IS_ERR(dp->pxclk)) {
-		dp->pxclk = NULL;
-		DRM_INFO("Failed to found pxclk\n");
+	if (dev->of_node) {
+		dp->pxclk = of_clk_get_by_name(dev->of_node, "pxclk");
+		if (IS_ERR(dp->pxclk)) {
+			dp->pxclk = NULL;
+			DRM_INFO("Failed to find pxclk\n");
+		}
+	} else {
+		dp->pxclk = devm_clk_get_optional(dev, "pxclk");
+		if (IS_ERR(dp->pxclk))
+			return dev_err_probe(dev, PTR_ERR(dp->pxclk),
+					     "failed to get optional pxclk\n");
 	}
 
-	ret = of_property_read_u32(dev->of_node, "gpios-bl", &dp->gpio_bl);
+	ret = device_property_read_u32(dev, "gpios-bl", &dp->gpio_bl);
 	if (ret || !gpio_is_valid(dp->gpio_bl)) {
-		dev_dbg(dev, "missing dt property: gpios-bl\n");
+		dev_dbg(dev, "missing property: gpios-bl\n");
 		dp->gpio_bl = INVALID_GPIO;
 	} else {
 		ret = gpio_request(dp->gpio_bl, NULL);
@@ -2806,9 +2835,9 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 		}
 	}
 
-	ret = of_property_read_u32(dev->of_node, "gpios-enable", &dp->gpio_enable);
+	ret = device_property_read_u32(dev, "gpios-enable", &dp->gpio_enable);
 	if (ret || !gpio_is_valid(dp->gpio_enable)) {
-		dev_dbg(dev, "missing dt property: gpios-enable\n");
+		dev_dbg(dev, "missing property: gpios-enable\n");
 		dp->gpio_enable = INVALID_GPIO;
 	} else {
 		ret = gpio_request(dp->gpio_enable, NULL);
@@ -2817,9 +2846,9 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 		}
 	}
 
-	ret = of_property_read_u32(dev->of_node, "gpios-power", &dp->gpio_power);
+	ret = device_property_read_u32(dev, "gpios-power", &dp->gpio_power);
 	if (ret || !gpio_is_valid(dp->gpio_power)) {
-		dev_dbg(dev, "missing dt property: gpios-power\n");
+		dev_dbg(dev, "missing property: gpios-power\n");
 		dp->gpio_power = INVALID_GPIO;
 	} else {
 		ret = gpio_request(dp->gpio_power, NULL);
@@ -2828,7 +2857,7 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 		}
 	}
 
-	if (of_property_read_u32(pdev->dev.of_node, "dp-id", &dp_id))
+	if (device_property_read_u32(dev, "dp-id", &dp_id))
 		dp->edp_mode = true;
 	else
 		dp->edp_mode = false;
@@ -2843,11 +2872,11 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 	if (dp->pxclk)
 		clk_prepare_enable(dp->pxclk);
 
-	if(INVALID_GPIO != dp->gpio_power)
+	if (dp->gpio_power != INVALID_GPIO)
 		gpio_direction_output(dp->gpio_power, 1);
-	if(INVALID_GPIO != dp->gpio_enable)
+	if (dp->gpio_enable != INVALID_GPIO)
 		gpio_direction_output(dp->gpio_enable, 1);
-	if(INVALID_GPIO != dp->gpio_bl)
+	if (dp->gpio_bl != INVALID_GPIO)
 		gpio_direction_output(dp->gpio_bl, 1);
 
 	/* Init Connector */
@@ -2886,7 +2915,12 @@ static int soc_dp_bind(struct device *dev, struct device *master, void *data)
 	}
 	drm_encoder_helper_add(&dp->encoder, &soc_dp_encoder_helper_funcs);
 
-	dp->encoder.possible_crtcs = drm_of_find_possible_crtcs(drm, dev->of_node);
+	if (dev->of_node)
+		dp->encoder.possible_crtcs =
+			drm_of_find_possible_crtcs(drm, dev->of_node);
+	else
+		/* Each ACPI display master currently owns one DPU CRTC. */
+		dp->encoder.possible_crtcs = BIT(0);
 	drm_connector_attach_encoder(&dp->connector, &dp->encoder);
 
 	platform_set_drvdata(pdev, dp);
@@ -3147,6 +3181,12 @@ static const struct of_device_id soc_dp_match[] = {
 };
 MODULE_DEVICE_TABLE(of, soc_dp_match);
 
+static const struct acpi_device_id soc_dp_acpi_match[] = {
+	{ "SPMT0012", 0 },
+	{}
+};
+MODULE_DEVICE_TABLE(acpi, soc_dp_acpi_match);
+
 struct platform_driver inno_dp_driver = {
 	.probe = inno_dp_probe,
 	.remove = inno_dp_remove,
@@ -3154,6 +3194,7 @@ struct platform_driver inno_dp_driver = {
 	.driver = {
 		.name = "spacemit-inno-dp-drv",
 		.of_match_table = soc_dp_match,
+		.acpi_match_table = ACPI_PTR(soc_dp_acpi_match),
 		.pm = &inno_dp_pm_ops,
 	},
 };
