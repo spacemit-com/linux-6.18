@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/component.h>
+#include <linux/acpi.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -24,6 +25,7 @@
 #include <linux/of_reserved_mem.h>
 #include <dt-bindings/display/spacemit_dpu.h>
 #include <linux/reset.h>
+#include <linux/property.h>
 #include "spacemit_cmdlist.h"
 #include "spacemit_dmmu.h"
 #include "spacemit_drm.h"
@@ -309,12 +311,17 @@ static int spacemit_crtc_atomic_update_mclk(struct drm_crtc *crtc,
 	clk_ctx = &a_crtc->clk_ctx;
 	cancel_work_sync(&a_crtc->work_update_clk); /* incase mclk fq doing */
 
-	a_crtc->cur_mclk = clk_get_rate(clk_ctx->mclk);
+	if (!a_crtc->dev->of_node && !clk_ctx->mclk) {
+		a_crtc->cur_mclk = new_ac->real_mclk;
+		a_crtc->new_mclk = new_ac->real_mclk;
+	} else {
+		a_crtc->cur_mclk = clk_get_rate(clk_ctx->mclk);
 
-	if (a_crtc->fix_max_mclk)
-		a_crtc->new_mclk = clk_round_rate(clk_ctx->mclk, a_crtc->max_mclk);
-	else
-		a_crtc->new_mclk = clk_round_rate(clk_ctx->mclk, new_ac->real_mclk);
+		if (a_crtc->fix_max_mclk)
+			a_crtc->new_mclk = clk_round_rate(clk_ctx->mclk, a_crtc->max_mclk);
+		else
+			a_crtc->new_mclk = clk_round_rate(clk_ctx->mclk, new_ac->real_mclk);
+	}
 
 	trace_u64_data("crtc mclk cur", a_crtc->cur_mclk);
 	trace_u64_data("crtc mclk new", a_crtc->new_mclk);
@@ -1385,7 +1392,7 @@ static irqreturn_t spacemit_dpu_isr(int irq, void *data)
 }
 
 static int spacemit_dpu_irqs_init(struct spacemit_crtc *a_crtc,
-				struct device_node *np, struct platform_device *pdev)
+				struct platform_device *pdev)
 {
 	int err;
 
@@ -1537,7 +1544,7 @@ static int spacemit_dpu_bind(struct device *dev, struct device *master, void *da
 		dpu_parse_dsi_ops(a_crtc);
 	}
 
-	ret = spacemit_dpu_irqs_init(a_crtc, np, pdev);
+	ret = spacemit_dpu_irqs_init(a_crtc, pdev);
 	if (ret)
 		return ret;
 
@@ -1547,10 +1554,12 @@ static int spacemit_dpu_bind(struct device *dev, struct device *master, void *da
 		return ret;
 	}
 
-	ret = of_reserved_mem_device_init(a_crtc->dev);
-	if (ret) {
-		DRM_ERROR("Failed to reserve dpu memory, ret:%d\n", ret);
-		return ret;
+	if (np) {
+		ret = of_reserved_mem_device_init(a_crtc->dev);
+		if (ret) {
+			DRM_ERROR("Failed to reserve dpu memory, ret:%d\n", ret);
+			return ret;
+		}
 	}
 
 #if IS_ENABLED(CONFIG_SPACEMIT_DDR_FC) && defined(CONFIG_PM)
@@ -1575,19 +1584,23 @@ static int spacemit_dpu_bind(struct device *dev, struct device *master, void *da
 		goto err_destroy_workqueue;
 	}
 
-	ports = of_get_child_by_name(np, "ports");
-	if (!ports) {
-		DRM_ERROR("CRTC %pOF has no ports node\n", np);
-		ret = -EINVAL;
-		goto err_destroy_workqueue;
-	}
+	if (np) {
+		ports = of_get_child_by_name(np, "ports");
+		if (!ports) {
+			DRM_ERROR("CRTC %pOF has no ports node\n", np);
+			ret = -EINVAL;
+			goto err_destroy_workqueue;
+		}
 
-	port = of_get_child_by_name(ports, "port");
-	if (!port) {
-		DRM_ERROR("CRTC %pOF has no port@X node\n", np);
-		of_node_put(ports);
-		ret = -EINVAL;
-		goto err_destroy_workqueue;
+		port = of_get_child_by_name(ports, "port");
+		if (!port) {
+			DRM_ERROR("CRTC %pOF has no port@X node\n", np);
+			of_node_put(ports);
+			ret = -EINVAL;
+			goto err_destroy_workqueue;
+		}
+	} else {
+		port = NULL;
 	}
 
 	ret = spacemit_crtc_bind_init(drm_dev, &a_crtc->crtc, plane, port);
@@ -1600,7 +1613,8 @@ static int spacemit_dpu_bind(struct device *dev, struct device *master, void *da
 	clk_ctx = &a_crtc->clk_ctx;
 	a_crtc->is_dpu_running = check_dpu_running_status;
 	a_crtc->nb.notifier_call = dpu_clkoffdet_notifier_handler;
-	clk_notifier_register(clk_ctx->mclk, &a_crtc->nb);
+	if (clk_ctx->mclk)
+		clk_notifier_register(clk_ctx->mclk, &a_crtc->nb);
 #endif
 	a_crtc->max_mclk_nb.notifier_call = dpu_max_mclk_notifier_hander;
 	dpu_max_mclk_notifier_register(&a_crtc->max_mclk_nb);
@@ -1612,7 +1626,8 @@ static int spacemit_dpu_bind(struct device *dev, struct device *master, void *da
 err_destroy_workqueue:
 	destroy_workqueue(a_crtc->dpu_trace_wq);
 alloc_fail:
-	of_reserved_mem_device_release(a_crtc->dev);
+	if (a_crtc->dev->of_node)
+		of_reserved_mem_device_release(a_crtc->dev);
 	return ret;
 }
 
@@ -1630,11 +1645,13 @@ static void spacemit_dpu_unbind(struct device *dev, struct device *master,
 	rm_spacemit_ddr_bw_cons(a_crtc->ddr_qos_cons);
 #endif
 	pm_runtime_disable(dev);
-	of_reserved_mem_device_release(a_crtc->dev);
+	if (a_crtc->dev->of_node)
+		of_reserved_mem_device_release(a_crtc->dev);
 	drm_crtc_cleanup(&a_crtc->crtc);
 
 #ifdef CONFIG_SPACEMIT_DEBUG
-	clk_notifier_unregister(clk_ctx->mclk, &a_crtc->nb);
+	if (clk_ctx->mclk)
+		clk_notifier_unregister(clk_ctx->mclk, &a_crtc->nb);
 #endif
 
 }
@@ -1648,14 +1665,14 @@ static int spacemit_dpu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct spacemit_crtc *a_crtc;
-	struct device_node *np = dev->of_node;
 	const char *str;
+	int ret;
 	u32 dpu_id;
 	u32 pipeline_id;
 	u32 is_edp;
 	u32 dpu_out_format;
 	DRM_INFO("%s()\n", __func__);
-	if (!dev->of_node) {
+	if (!dev->of_node && !has_acpi_companion(dev)) {
 		DRM_DEV_ERROR(dev, "can't find dpu devices\n");
 		return -ENODEV;
 	}
@@ -1685,34 +1702,40 @@ static int spacemit_dpu_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(a_crtc->dsc_reset))
 		DRM_DEV_DEBUG(dev, "not found dsc_reset\n");
 
-	if (of_property_read_u32(np, "pipeline-id", &pipeline_id))
+	if (device_property_read_u32(dev, "pipeline-id", &pipeline_id))
 		return -EINVAL;
 	a_crtc->dev_id = pipeline_id;
 
-	if (of_property_read_u32(np, "dpu-id", &dpu_id)) {
+	if (device_property_read_u32(dev, "dpu-id", &dpu_id)) {
 		DRM_INFO("%s() dpu id was not found\n", __func__);
 		a_crtc->dpu_id = 0;
-	} else
+	} else {
 		a_crtc->dpu_id = dpu_id;
+	}
 
-	if (of_property_read_u32(np, "is_edp", &is_edp))
+	if (device_property_read_u32(dev, "is_edp", &is_edp))
 		return -EINVAL;
-	a_crtc->is_edp = is_edp ? true : false;
+	a_crtc->is_edp = !!is_edp;
 
-	if (of_property_read_u32(np, "out-format", &dpu_out_format))
+	if (device_property_read_u32(dev, "out-format", &dpu_out_format))
 		dpu_out_format = OUTFMT_RGB888;
 	a_crtc->out_format = dpu_out_format;
 
-	if (!of_property_read_string(np, "ip", &str))
+	if (!device_property_read_string(dev, "ip", &str))
 		a_crtc->core = dpu_core_ops_attach(str);
 	else
 		DRM_WARN("ip was not found\n");
 
-	/* Clk dts nodes must be parsed in head of pm_runtime_xxx */
-	if (a_crtc->core && a_crtc->core->parse_dt)
-		a_crtc->core->parse_dt(a_crtc, np);
+	/* Parse firmware resources before runtime PM initialization. */
+	if (a_crtc->core && a_crtc->core->parse_fw) {
+		ret = a_crtc->core->parse_fw(a_crtc, dev);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to parse DPU firmware data\n");
+	}
 
-	spacemit_dpu_setup_bootloader_mem(dev);
+	if (dev->of_node)
+		spacemit_dpu_setup_bootloader_mem(dev);
 
 	return component_add(dev, &dpu_component_ops);
 }
@@ -1830,12 +1853,19 @@ static const struct of_device_id dpu_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, dpu_match_table);
 
+static const struct acpi_device_id dpu_acpi_match[] = {
+	{ "SPMT0005", 0 },
+	{},
+};
+MODULE_DEVICE_TABLE(acpi, dpu_acpi_match);
+
 struct platform_driver spacemit_dpu_driver = {
 	.probe = spacemit_dpu_probe,
 	.remove = spacemit_dpu_remove,
 	.driver = {
 		.name = "spacemit-dpu-drv",
 		.of_match_table = dpu_match_table,
+		.acpi_match_table = ACPI_PTR(dpu_acpi_match),
 		.pm = &dpu_pm_ops,
 	},
 };
