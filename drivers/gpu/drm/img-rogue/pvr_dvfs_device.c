@@ -49,7 +49,11 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #endif
 #include <linux/version.h>
 #include <linux/device.h>
+#if defined(CONFIG_ACPI)
+#include <linux/acpi.h>
+#endif
 #include <drm/drm.h>
+#include <linux/of.h>
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0))
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
@@ -985,6 +989,11 @@ static int RegisterCoolingDevice(struct device *dev,
 		return 0;
 	}
 
+	if (!dev->of_node) {
+		dev_info(dev, "Cooling: firmware node is not Device Tree, not enabling OF devfreq cooling");
+		return 0;
+	}
+
 	of_node = of_node_get(dev->of_node);
 
 	psDVFSDevice->psDevfreqCoolingDevice = of_devfreq_cooling_register_power(
@@ -1145,6 +1154,19 @@ PVRSRV_ERROR RegisterDVFSDevice(PPVRSRV_DEVICE_NODE psDeviceNode)
 	psDVFSDeviceCfg = &psDeviceNode->psDevConfig->sDVFS.sDVFSDeviceCfg;
 	psDVFSGovernorCfg = &psDeviceNode->psDevConfig->sDVFS.sDVFSGovernorCfg;
 	psRGXTimingInfo = ((RGX_DATA *)psDeviceNode->psDevConfig->hDevData)->psRGXTimingInfo;
+
+	/*
+	 * ACPI currently hands the GPU over at a fixed DXE-programmed clock.
+	 * The generic clock rate path makes the CSR window unresponsive, so do
+	 * not register a governor that would later request OPP transitions.
+	 */
+#if defined(CONFIG_ACPI)
+	if (has_acpi_companion(psDev)) {
+		psDVFSDevice->eState = PVR_DVFS_STATE_READY;
+		return PVRSRV_OK;
+	}
+#endif
+
 	psDeviceNode->psDevConfig->sDVFS.sDVFSDevice.eState = PVR_DVFS_STATE_READY;
 
 	err = GetOPPValues(psDev, &min_freq, &min_volt, &max_freq, &pvr_freq_table);

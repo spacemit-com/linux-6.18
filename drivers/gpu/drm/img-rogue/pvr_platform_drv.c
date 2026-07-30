@@ -48,6 +48,7 @@
 #include <drm/drm_print.h>
 #include <linux/mod_devicetable.h>
 #include <linux/dma-mapping.h>
+#include <linux/acpi.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #else
@@ -241,9 +242,14 @@ static const struct of_device_id pvr_of_ids[] = {
 	{},
 };
 
-#if !defined(CHROMIUMOS_KERNEL)
 MODULE_DEVICE_TABLE(of, pvr_of_ids);
-#endif
+
+static const struct acpi_device_id pvr_acpi_ids[] __maybe_unused = {
+	{ "SPMT0004", 0 },
+	{ }
+};
+
+MODULE_DEVICE_TABLE(acpi, pvr_acpi_ids);
 
 static struct platform_device_id pvr_platform_ids[] = {
 #if defined(SYS_RGX_DEV_NAME)
@@ -264,14 +270,13 @@ static struct platform_device_id pvr_platform_ids[] = {
 	{ }
 };
 
-#if !defined(CHROMIUMOS_KERNEL)
 MODULE_DEVICE_TABLE(platform, pvr_platform_ids);
-#endif
 
 static struct platform_driver pvr_platform_driver = {
 	.driver = {
 		.name		= DRVNAME,
 		.of_match_table	= of_match_ptr(pvr_of_ids),
+		.acpi_match_table = ACPI_PTR(pvr_acpi_ids),
 		.pm		= &pvr_pm_ops,
 	},
 	.id_table		= pvr_platform_ids,

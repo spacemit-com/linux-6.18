@@ -42,7 +42,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */ /**************************************************************************/
 
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/pm_opp.h>
+#include <linux/property.h>
+#include <linux/acpi.h>
 
 #include "interrupt_support.h"
 #include "pvrsrv_device.h"
@@ -60,6 +63,18 @@ static RGX_DATA					gsRGXData;
 static PVRSRV_DEVICE_CONFIG		gsDevices[1];
 static PHYS_HEAP_FUNCTIONS		gsPhysHeapFuncs;
 static PHYS_HEAP_CONFIG			gsPhysHeapConfig[3];
+
+static PVRSRV_SYS_POWER_STATE
+spacemit_acpi_gpu_domain_power(PVRSRV_DEVICE_NODE *psDeviceNode)
+{
+	struct device *dev = (struct device *)psDeviceNode->psDevConfig->pvOSDevice;
+
+	if (!dev)
+		return PVRSRV_SYS_POWER_STATE_OFF;
+
+	return pm_runtime_active(dev) ? PVRSRV_SYS_POWER_STATE_ON
+				      : PVRSRV_SYS_POWER_STATE_OFF;
+}
 
 #if defined(SUPPORT_LINUX_DVFS) || defined(SUPPORT_PDVFS)
 
@@ -230,6 +245,9 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 		return PVRSRV_ERROR_OUT_OF_MEMORY;
 	}
 
+	if (has_acpi_companion((struct device *)pvOSDevice))
+		gsDevices[0].pfnGpuDomainPower = spacemit_acpi_gpu_domain_power;
+
 #if defined(SUPPORT_LINUX_DVFS) || defined(SUPPORT_PDVFS)
 	/*
 	 * Provide fallback OPP table for system layer.
@@ -242,9 +260,9 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 	gsDevices[0].sDVFS.sDVFSDeviceCfg.pfnSetVoltage = stSetVoltage;
 #endif
 #if defined(SUPPORT_LINUX_DVFS)
-	/* Load DVFS parameters from device tree with fallback defaults */
+	/* Load DVFS parameters from firmware properties with fallback defaults */
 	{
-		struct device_node *np = ((struct device *)pvOSDevice)->of_node;
+		struct device *dev = (struct device *)pvOSDevice;
 		IMG_UINT32 poll_ms = 300;
 		IMG_UINT32 up_threshold = 75;
 		IMG_UINT32 down_differential = 15;
@@ -252,15 +270,15 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 		IMG_UINT32 dvfs_config[4];
 
 		/*
-		 * Try to read compact format from DT:
+		 * Try to read compact format from firmware node:
 		 * dvfs-config = <poll_ms up_threshold down_differential idle_req>
 		 */
-		if (np && !of_property_read_u32_array(np, "dvfs-config", dvfs_config, 4)) {
+		if (!device_property_read_u32_array(dev, "dvfs-config", dvfs_config, 4)) {
 			poll_ms = dvfs_config[0];
 			up_threshold = dvfs_config[1];
 			down_differential = dvfs_config[2];
 			idle_req = dvfs_config[3] ? IMG_TRUE : IMG_FALSE;
-			PVR_DPF((PVR_DBG_MESSAGE, "DVFS: Loaded config from DT (compact format)"));
+			PVR_DPF((PVR_DBG_MESSAGE, "DVFS: Loaded config from firmware properties"));
 		} else {
 			PVR_DPF((PVR_DBG_MESSAGE, "DVFS: Using default parameters"));
 		}
