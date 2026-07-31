@@ -4,6 +4,7 @@
  * Copyright (C) 2025 Yixun Lan <dlan@gentoo.org>
  */
 
+#include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/gpio/driver.h>
 #include <linux/gpio/generic.h>
@@ -11,11 +12,12 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
-#include <linux/module.h>
 #include <linux/mfd/syscon.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/version.h>
@@ -41,6 +43,7 @@ struct spacemit_gpio_reg_offsets {
 
 #define SPACEMIT_NR_BANKS		4
 #define SPACEMIT_NR_GPIOS_PER_BANK	32
+#define SPACEMIT_NR_GPIOS_TOTAL		(SPACEMIT_NR_BANKS * SPACEMIT_NR_GPIOS_PER_BANK)
 
 /* K1 reg_offsets */
 static const struct spacemit_gpio_reg_offsets k1_regs = {
@@ -122,47 +125,122 @@ struct spacemit_gpio {
 	struct regmap *rm_gpio_edge;
 	const struct spacemit_gpio_data *data;
 	struct spacemit_gpio_bank sgb[SPACEMIT_NR_BANKS];
+	/*
+	 * ACPI describes the controller as a single GPIO device and numbers
+	 * GpioInt pins across all banks (0..127), so in that case a single
+	 * unified chip covering every bank is registered instead of one chip
+	 * per bank. See spacemit_gpio_probe().
+	 */
+	struct gpio_chip gc;
+	bool unified;
 };
+
+/* Bank and in-bank bit for a unified-chip GPIO offset. */
+static struct spacemit_gpio_bank *spacemit_gpio_offs_to_bank(struct spacemit_gpio *sg,
+							     unsigned int offset,
+							     u32 *bit)
+{
+	if (bit)
+		*bit = BIT(offset % SPACEMIT_NR_GPIOS_PER_BANK);
+
+	return &sg->sgb[offset / SPACEMIT_NR_GPIOS_PER_BANK];
+}
 
 static u32 spacemit_gpio_bank_index(struct spacemit_gpio_bank *gb)
 {
 	return (u32)(gb - gb->sg->sgb);
 }
 
-static irqreturn_t spacemit_gpio_irq_handler(int irq, void *dev_id)
+/* Service one bank; returns true if any interrupt was dispatched. */
+static bool spacemit_gpio_handle_bank(struct spacemit_gpio_bank *gb,
+				      struct irq_domain *domain,
+				      unsigned int hwirq_base)
 {
-	struct spacemit_gpio_bank *gb = dev_id;
 	u32 reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gedr;
 	unsigned long pending;
 	u32 n, gedr;
 
 	regmap_read(gb->sg->rm_gpio, reg_offset, &gedr);
 	if (!gedr)
-		return IRQ_NONE;
+		return false;
 	regmap_write(gb->sg->rm_gpio, reg_offset, gedr);
 
 	pending = gedr & gb->irq_mask;
 	if (!pending)
-		return IRQ_NONE;
+		return false;
 
-	for_each_set_bit(n, &pending, BITS_PER_LONG)
-		handle_nested_irq(irq_find_mapping(gb->chip.gc.irq.domain, n));
+	for_each_set_bit(n, &pending, SPACEMIT_NR_GPIOS_PER_BANK) {
+		unsigned int irq = irq_find_mapping(domain, hwirq_base + n);
+		if (irq)
+			handle_nested_irq(irq);
+	}
+
+	return true;
+}
+
+static irqreturn_t spacemit_gpio_irq_handler(int irq, void *dev_id)
+{
+	struct spacemit_gpio_bank *gb = dev_id;
+
+	if (!spacemit_gpio_handle_bank(gb, gb->chip.gc.irq.domain, 0))
+		return IRQ_NONE;
 
 	return IRQ_HANDLED;
 }
 
+/*
+ * Unified-chip variant: all banks share one irq and one irq domain, so poll
+ * every bank and translate each pending pin to its chip-wide hwirq.
+ */
+static irqreturn_t spacemit_gpio_irq_handler_unified(int irq, void *dev_id)
+{
+	struct spacemit_gpio *sg = dev_id;
+	bool handled = false;
+	unsigned int i;
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++)
+		handled |= spacemit_gpio_handle_bank(&sg->sgb[i], sg->gc.irq.domain,
+						     i * SPACEMIT_NR_GPIOS_PER_BANK);
+
+	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/*
+ * Resolve the bank and in-bank bit an irq_data refers to.
+ *
+ * gpiolib stores the struct gpio_chip as the irq chip data. For the per-bank
+ * chips that chip is embedded in the bank itself and the hwirq is already
+ * bank-relative. For the unified ACPI chip the hwirq spans all banks, so it
+ * has to be split into bank index and bit.
+ */
+static struct spacemit_gpio_bank *spacemit_gpio_irqd_to_bank(struct irq_data *d, u32 *bit)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	irq_hw_number_t hwirq = irqd_to_hwirq(d);
+	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
+
+	if (gb->sg->unified)
+		return spacemit_gpio_offs_to_bank(gb->sg, hwirq, bit);
+
+	if (bit)
+		*bit = BIT(hwirq);
+
+	return gb;
+}
+
 static void spacemit_gpio_irq_ack(struct irq_data *d)
 {
-	struct spacemit_gpio_bank *gb = irq_data_get_irq_chip_data(d);
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 	u32 reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gedr;
 
-	regmap_write(gb->sg->rm_gpio, reg_offset, BIT(irqd_to_hwirq(d)));
+	regmap_write(gb->sg->rm_gpio, reg_offset, bit);
 }
 
 static void spacemit_gpio_irq_mask(struct irq_data *d)
 {
-	struct spacemit_gpio_bank *gb = irq_data_get_irq_chip_data(d);
-	u32 bit = BIT(irqd_to_hwirq(d));
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
 	gb->irq_mask &= ~bit;
 	regmap_write(gb->sg->rm_gpio,
@@ -183,8 +261,8 @@ static void spacemit_gpio_irq_mask(struct irq_data *d)
 
 static void spacemit_gpio_irq_unmask(struct irq_data *d)
 {
-	struct spacemit_gpio_bank *gb = irq_data_get_irq_chip_data(d);
-	u32 bit = BIT(irqd_to_hwirq(d));
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
 	gb->irq_mask |= bit;
 
@@ -205,8 +283,8 @@ static void spacemit_gpio_irq_unmask(struct irq_data *d)
 
 static int spacemit_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 {
-	struct spacemit_gpio_bank *gb = irq_data_get_irq_chip_data(d);
-	u32 bit = BIT(irqd_to_hwirq(d));
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
 	if (type & IRQ_TYPE_EDGE_RISING) {
 		gb->irq_rising_edge |= bit;
@@ -237,9 +315,17 @@ static int spacemit_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 
 static void spacemit_gpio_irq_print_chip(struct irq_data *data, struct seq_file *p)
 {
-	struct spacemit_gpio_bank *gb = irq_data_get_irq_chip_data(data);
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(data, NULL);
 
-	seq_printf(p, "%s-%d", dev_name(gb->chip.gc.parent), spacemit_gpio_bank_index(gb));
+	/*
+	 * The per-bank chips are one chip per bank, so the bank index
+	 * identifies the chip. The unified chip spans all banks, so printing a
+	 * bank index there would make one chip look like four.
+	 */
+	if (gb->sg->unified)
+		seq_printf(p, "%s", dev_name(gb->sg->dev));
+	else
+		seq_printf(p, "%s-%d", dev_name(gb->sg->dev), spacemit_gpio_bank_index(gb));
 }
 
 static struct irq_chip spacemit_gpio_chip = {
@@ -253,6 +339,13 @@ static struct irq_chip spacemit_gpio_chip = {
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
+/*
+ * Only meaningful for the per-bank chips, where each bank is a separate
+ * gpio_chip that a DT phandle can name. It is deliberately not installed on
+ * the unified ACPI chip: there is a single chip covering all banks, so no
+ * instance to select. Were it installed, the comparison below could never
+ * match &sg->gc and would silently reject every lookup.
+ */
 static bool spacemit_of_node_instance_match(struct gpio_chip *gc, unsigned int i)
 {
 	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
@@ -263,19 +356,41 @@ static bool spacemit_of_node_instance_match(struct gpio_chip *gc, unsigned int i
 	return (gc == &sg->sgb[i].chip.gc);
 }
 
-static int spacemit_gpio_get(struct gpio_chip *gc, unsigned int offset)
+/*
+ * Map a chip-relative GPIO offset to its bank and bit mask.
+ *
+ * For per-bank chips the offset is already bank-relative. For the unified
+ * ACPI chip it spans all banks and gets split here.
+ */
+static struct spacemit_gpio_bank *spacemit_gpio_resolve(struct gpio_chip *gc,
+							unsigned int offset,
+							u32 *bit)
 {
 	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
+
+	if (gb->sg->unified)
+		return spacemit_gpio_offs_to_bank(gb->sg, offset, bit);
+
+	if (bit)
+		*bit = BIT(offset);
+
+	return gb;
+}
+
+static int spacemit_gpio_get(struct gpio_chip *gc, unsigned int offset)
+{
+	u32 bit, val;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_resolve(gc, offset, &bit);
 	u32 reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gplr;
-	u32 val;
 
 	regmap_read(gb->sg->rm_gpio, reg_offset, &val);
-	return !!(val & BIT(offset));
+	return !!(val & bit);
 }
 
 static int spacemit_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 {
-	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_resolve(gc, offset, &bit);
 	u32 reg_offset;
 
 	if (value)
@@ -283,26 +398,101 @@ static int spacemit_gpio_set(struct gpio_chip *gc, unsigned int offset, int valu
 	else
 		reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gpcr;
 
-	return regmap_write(gb->sg->rm_gpio, reg_offset, BIT(offset));
+	return regmap_write(gb->sg->rm_gpio, reg_offset, bit);
 }
 
 static int spacemit_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
 {
-	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_resolve(gc, offset, &bit);
 	u32 reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gcdr;
 
-	regmap_write(gb->sg->rm_gpio, reg_offset, BIT(offset));
+	regmap_write(gb->sg->rm_gpio, reg_offset, bit);
 	return 0;
 }
 
 static int spacemit_gpio_direction_output(struct gpio_chip *gc, unsigned int offset, int value)
 {
-	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_resolve(gc, offset, &bit);
 	u32 reg_offset = gb->bank_offset + gb->sg->data->reg_offsets->gsdr;
 
-	regmap_write(gb->sg->rm_gpio, reg_offset, BIT(offset));
+	regmap_write(gb->sg->rm_gpio, reg_offset, bit);
 	spacemit_gpio_set(gc, offset, value);
 	return 0;
+}
+
+/* Mask and clear all interrupt/edge-detect state for one bank. */
+static void spacemit_gpio_init_bank_hw(struct spacemit_gpio_bank *gb)
+{
+	const struct spacemit_gpio_reg_offsets *regs = gb->sg->data->reg_offsets;
+	struct regmap *rm = gb->sg->rm_gpio;
+
+	/* Disable Interrupt */
+	regmap_write(rm, gb->bank_offset + regs->gapmask, 0);
+	/* Disable Edge Detection Settings */
+	regmap_write(rm, gb->bank_offset + regs->grer, 0x0);
+	regmap_write(rm, gb->bank_offset + regs->gfer, 0x0);
+	/* Clear Interrupt */
+	regmap_write(rm, gb->bank_offset + regs->gcrer, 0xffffffff);
+	regmap_write(rm, gb->bank_offset + regs->gcfer, 0xffffffff);
+	/* Clear edge detect status */
+	regmap_write(rm, gb->bank_offset + regs->gedr, 0xffffffff);
+}
+
+/*
+ * Register one unified gpio_chip covering all banks, with chip-wide GPIO
+ * numbering. Used on ACPI, where the firmware describes a single GPIO device
+ * and GpioInt pin numbers are relative to it rather than to a bank.
+ */
+static int spacemit_gpio_add_unified(struct spacemit_gpio *sg, int irq)
+{
+	struct gpio_chip *gc = &sg->gc;
+	struct device *dev = sg->dev;
+	struct gpio_irq_chip *girq;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
+		sg->sgb[i].sg = sg;
+		sg->sgb[i].bank_offset = sg->data->bank_offsets[i];
+		spacemit_gpio_init_bank_hw(&sg->sgb[i]);
+	}
+
+	/* dev_name() outlives the chip, no need to copy it. */
+	gc->label	= dev_name(dev);
+	gc->request	= gpiochip_generic_request;
+	gc->free	= gpiochip_generic_free;
+	gc->get		= spacemit_gpio_get;
+	gc->set		= spacemit_gpio_set;
+	gc->parent	= dev;
+	gc->direction_input	= spacemit_gpio_direction_input;
+	gc->direction_output	= spacemit_gpio_direction_output;
+	gc->base	= -1;
+	gc->ngpio	= SPACEMIT_NR_GPIOS_TOTAL;
+
+	girq			= &gc->irq;
+	girq->threaded		= true;
+	girq->handler		= handle_simple_irq;
+	gpio_irq_chip_set_chip(girq, &spacemit_gpio_chip);
+
+	ret = devm_request_threaded_irq(dev, irq, NULL,
+					spacemit_gpio_irq_handler_unified,
+					IRQF_ONESHOT | IRQF_SHARED,
+					gc->label, sg);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to register IRQ\n");
+
+	/*
+	 * gpiochip_get_data() returns this for every offset; the per-offset
+	 * bank is resolved from sg in spacemit_gpio_resolve().
+	 *
+	 * Unlike the per-bank chips this deliberately does not mark the domain
+	 * with DOMAIN_BUS_WIRED: that token exists to select the DT three-cell
+	 * form in gpiochip_irq_select(), and there is neither a bank to select
+	 * nor a three-cell form here.
+	 */
+	return devm_gpiochip_add_data(dev, gc, &sg->sgb[0]);
 }
 
 static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
@@ -316,6 +506,9 @@ static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
 
 	gb->bank_offset = sg->data->bank_offsets[index];
 	gc->label	= devm_kasprintf(dev, GFP_KERNEL, "%s-bank%d", dev_name(dev), index);
+	if (!gc->label)
+		return -ENOMEM;
+
 	gc->request	= gpiochip_generic_request;
 	gc->free	= gpiochip_generic_free;
 	gc->get		= spacemit_gpio_get;
@@ -337,18 +530,7 @@ static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
 
 	gpio_irq_chip_set_chip(girq, &spacemit_gpio_chip);
 
-	/* Disable Interrupt */
-	regmap_write(gb->sg->rm_gpio, gb->bank_offset + gb->sg->data->reg_offsets->gapmask, 0);
-	/* Disable Edge Detection Settings */
-	regmap_write(gb->sg->rm_gpio, gb->bank_offset + gb->sg->data->reg_offsets->grer, 0x0);
-	regmap_write(gb->sg->rm_gpio, gb->bank_offset + gb->sg->data->reg_offsets->gfer, 0x0);
-	/* Clear Interrupt */
-	regmap_write(gb->sg->rm_gpio,
-		     gb->bank_offset + gb->sg->data->reg_offsets->gcrer,
-		     0xffffffff);
-	regmap_write(gb->sg->rm_gpio,
-		     gb->bank_offset + gb->sg->data->reg_offsets->gcfer,
-		     0xffffffff);
+	spacemit_gpio_init_bank_hw(gb);
 
 	ret = devm_request_threaded_irq(dev, irq, NULL,
 					spacemit_gpio_irq_handler,
@@ -383,8 +565,9 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	sg->dev = dev;
+	sg->unified = has_acpi_companion(dev);
 
-	data = of_device_get_match_data(dev);
+	data = device_get_match_data(dev);
 	if (!data)
 		return dev_err_probe(dev, -EINVAL, "Unsupported compatible\n");
 
@@ -398,9 +581,17 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 	 * of irq chip callbacks (__setup_irq holds desc->lock, a raw_spinlock).
 	 * use_raw_spinlock keeps raw_spin_lock_irqsave semantics on all configs.
 	 */
-	gpio_np = of_parse_phandle(np, "syscon-gpio-regs", 0);
-	base = devm_of_iomap(dev, gpio_np, 0, NULL);
-	of_node_put(gpio_np);
+	/*
+	 * ACPI describes both register windows as MMIO resources, while DT
+	 * points at them through syscon phandles.
+	 */
+	if (has_acpi_companion(dev)) {
+		base = devm_platform_ioremap_resource(pdev, 0);
+	} else {
+		gpio_np = of_parse_phandle(np, "syscon-gpio-regs", 0);
+		base = devm_of_iomap(dev, gpio_np, 0, NULL);
+		of_node_put(gpio_np);
+	}
 	if (IS_ERR(base))
 		return dev_err_probe(dev, PTR_ERR(base),
 				     "Failed to iomap gpio registers\n");
@@ -410,22 +601,63 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(sg->rm_gpio),
 				     "Failed to init gpio regmap\n");
 
-	sg->rm_gpio_edge = syscon_regmap_lookup_by_phandle(np, "syscon-gpio-edge");
-	if (IS_ERR(sg->rm_gpio_edge))
-		return dev_err_probe(dev, PTR_ERR(sg->rm_gpio_edge),
-				     "Failed to get syscon-gpio-edge regmap\n");
+	if (has_acpi_companion(dev)) {
+		/*
+		 * The edge-detect register window is currently unused by this
+		 * driver; treat it as optional so firmware that omits it does
+		 * not prevent probe from succeeding.
+		 */
+		base = devm_platform_ioremap_resource(pdev, 1);
+		if (!IS_ERR(base)) {
+			sg->rm_gpio_edge = devm_regmap_init_mmio(dev, base,
+								 &spacemit_gpio_regmap_config);
+			if (IS_ERR(sg->rm_gpio_edge))
+				return dev_err_probe(dev, PTR_ERR(sg->rm_gpio_edge),
+						     "Failed to init gpio edge regmap\n");
+		} else if (PTR_ERR(base) != -ENOENT) {
+			return dev_err_probe(dev, PTR_ERR(base),
+					     "Failed to ioremap gpio edge registers\n");
+		} else {
+			dev_dbg(dev, "No gpio edge MMIO resource, ignoring\n");
+		}
+	} else {
+		sg->rm_gpio_edge = syscon_regmap_lookup_by_phandle(np, "syscon-gpio-edge");
+		if (IS_ERR(sg->rm_gpio_edge))
+			return dev_err_probe(dev, PTR_ERR(sg->rm_gpio_edge),
+					     "Failed to get gpio edge regmap\n");
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
 
-	core_clk = devm_clk_get_enabled(dev, "core");
-	if (IS_ERR(core_clk))
-		return dev_err_probe(dev, PTR_ERR(core_clk), "failed to get clock\n");
-
-	bus_clk = devm_clk_get_enabled(dev, "bus");
+	/*
+	 * ACPI firmware enables the controller clocks itself and exposes no
+	 * named clock references; use optional variants there. DT must
+	 * describe the clocks and probe fails if they are absent.
+	 */
+	if (has_acpi_companion(dev)) {
+		core_clk = devm_clk_get_optional_enabled(dev, "core");
+		if (IS_ERR(core_clk))
+			return dev_err_probe(dev, PTR_ERR(core_clk), "failed to get core clock\n");
+		bus_clk = devm_clk_get_optional_enabled(dev, "bus");
+	} else {
+		core_clk = devm_clk_get_enabled(dev, "core");
+		if (IS_ERR(core_clk))
+			return dev_err_probe(dev, PTR_ERR(core_clk), "failed to get core clock\n");
+		bus_clk = devm_clk_get_enabled(dev, "bus");
+	}
 	if (IS_ERR(bus_clk))
 		return dev_err_probe(dev, PTR_ERR(bus_clk), "failed to get bus clock\n");
+
+	/*
+	 * ACPI describes one GPIO device for the whole controller and numbers
+	 * GpioInt pins across all banks, so register a single chip there. DT
+	 * keeps one chip per bank: its bindings number GPIOs per bank and rely
+	 * on of_node_instance_match() for the three-cell form.
+	 */
+	if (sg->unified)
+		return spacemit_gpio_add_unified(sg, irq);
 
 	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
 		ret = spacemit_gpio_add_bank(sg, i, irq);
@@ -446,6 +678,14 @@ static const struct spacemit_gpio_data k3_data = {
 	.bank_offsets = k3_bank_offsets,
 };
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id spacemit_gpio_acpi_match[] = {
+	{ "SPMT0011", (kernel_ulong_t)&k3_data },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_gpio_acpi_match);
+#endif
+
 static const struct of_device_id spacemit_gpio_dt_ids[] = {
 	{ .compatible = "spacemit,k1-gpio", .data = &k1_data },
 	{ .compatible = "spacemit,k3-gpio", .data = &k3_data },
@@ -458,6 +698,7 @@ static struct platform_driver spacemit_gpio_driver = {
 	.driver		= {
 		.name	= "spacemit-gpio",
 		.of_match_table = spacemit_gpio_dt_ids,
+		.acpi_match_table = ACPI_PTR(spacemit_gpio_acpi_match),
 	},
 };
 module_platform_driver(spacemit_gpio_driver);
