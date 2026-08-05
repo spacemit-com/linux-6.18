@@ -35,7 +35,7 @@ pvr_power_put(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 
-	return pm_runtime_put(drm_dev->dev);
+	return pm_runtime_put_autosuspend(drm_dev->dev);
 }
 
 int pvr_power_domains_init(struct pvr_device *pvr_dev);
@@ -55,5 +55,6 @@ struct pvr_power_sequence_ops {
 
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_manual;
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_pwrseq;
+extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_acpi;
 
 #endif /* PVR_POWER_H */
