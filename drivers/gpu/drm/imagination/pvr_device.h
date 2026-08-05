@@ -112,6 +112,9 @@ struct pvr_device {
 	/** @device_data: Pointer to platform-specific data. */
 	const struct pvr_device_data *device_data;
 
+	/** @core_clock_rate: Fixed core clock rate, used when no clk provider exists. */
+	u32 core_clock_rate;
+
 	/** @regs_resource: Resource representing device control registers. */
 	struct resource *regs_resource;
 
@@ -346,6 +349,8 @@ struct pvr_device {
 	/** @has_safety_events: Whether this device can raise safety events. */
 	bool has_safety_events;
 };
+
+u32 pvr_device_core_clock_rate(struct pvr_device *pvr_dev);
 
 /**
  * struct pvr_file - powervr-specific data to be assigned to &struct
