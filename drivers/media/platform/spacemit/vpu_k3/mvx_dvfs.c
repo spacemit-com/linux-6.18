@@ -37,6 +37,7 @@
 #include <linux/pm_qos.h>
 #include <linux/kthread.h>
 #include <linux/delay.h>
+#include <linux/property.h>
 #include <linux/stat.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
@@ -927,7 +928,7 @@ void mvx_dvfs_init(struct device *dev)
 			mvx_dvfs_ctx.min_freq = vpufclk_freqtable[i].freq;
 		}
 
-		mvx_dvfs_ctx.clock = devm_clk_get(dev, NULL);
+		mvx_dvfs_ctx.clock = devm_clk_get_optional(dev, NULL);
 		mvx_dvfs_ctx.poll_interval_ms = POLL_INTERVAL_MS;
 
 		init_waitqueue_head(&dvfs_wq);
@@ -944,7 +945,7 @@ void mvx_dvfs_init(struct device *dev)
 		mvx_device = dev;
 
 #ifdef CONFIG_THERMAL
-		if (of_find_property(dev->of_node, "#cooling-cells", NULL)) {
+		if (device_property_present(dev, "#cooling-cells")) {
 			mvx_dvfs_ctx.max_state = FREQ_TABLE_SIZE - 1;
 			mvx_dvfs_ctx.cur_state = 0; // VPU_VMIN_LEVEL_6 for cur_state 0
 			mvx_dvfs_ctx.cdev =
@@ -1012,7 +1013,7 @@ void mvx_dvfs_deinit(struct device *dev)
 	}
 #endif
 
-	devm_clk_put(mvx_device, mvx_dvfs_ctx.clock);
+	mvx_dvfs_ctx.clock = NULL;
 	initialized = false;
 	mvx_device = NULL;
 	if (!sem_failed) {

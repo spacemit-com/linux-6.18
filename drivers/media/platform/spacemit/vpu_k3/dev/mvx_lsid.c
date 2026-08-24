@@ -34,7 +34,7 @@
  ****************************************************************************/
 
 #include <linux/device.h>
-#include <linux/of.h>
+#include <linux/property.h>
 #include "mvx_if.h"
 #include "mvx_hwreg.h"
 #include "mvx_lsid.h"
@@ -131,7 +131,8 @@ int mvx_lsid_map(struct mvx_lsid *lsid, struct mvx_lsid_pcb *pcb)
 	mvx_hwreg_write_lsid(hwreg, lsid->lsid, MVX_HWREG_MMU_CTRL, pcb->mmu_ctrl);
 	mvx_hwreg_write_lsid(hwreg, lsid->lsid, MVX_HWREG_FLUSH_ALL, 0);
 
-	if (of_property_read_u32_array(lsid->dev->of_node, "busattr", busattr, ARRAY_SIZE(busattr))) {
+	if (device_property_read_u32_array(lsid->dev, "busattr", busattr,
+					   ARRAY_SIZE(busattr))) {
 		MVX_LOG_PRINT(&mvx_log_dev, MVX_LOG_VERBOSE, "busattr in of_node is not available.");
 
 		/* We apply default values in this case. */

@@ -33,15 +33,14 @@
  * Includes
  ****************************************************************************/
 
+#include <linux/acpi.h>
 #include <linux/bitops.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
-#include <linux/of_address.h>
 #include <linux/of_device.h>
-#include <linux/of_irq.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
@@ -70,6 +69,7 @@
 
 #define MVX_PCI_VENDOR 0x13b5
 #define MVX_PCI_DEVICE 0x0001
+#define MVX_DEFAULT_CLOCK_RATE 1000000000U
 
 /****************************************************************************
  * Types
@@ -87,6 +87,10 @@ struct mvx_client_session {
 /****************************************************************************
  * Static variables and functions
  ****************************************************************************/
+
+#ifdef CONFIG_PM
+static int mvx_pm_runtime_resume(struct device *dev);
+#endif
 
 static struct mvx_dev_ctx *client_ops_to_ctx(struct mvx_client_ops *client)
 {
@@ -300,10 +304,27 @@ static int mvx_dev_probe(struct device *dev, struct resource *iores, struct reso
 		return -EINVAL;
 
 	ctx->dev = dev;
-	ctx->clock = devm_clk_get(dev, NULL);
+	ctx->clock = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(ctx->clock))
+		return PTR_ERR(ctx->clock);
+
 	mutex_init(&ctx->pm_mutex);
 
 	dev_set_drvdata(dev, ctx);
+
+#ifdef CONFIG_PM
+	/*
+	 * pm_runtime_get_sync() does not invoke runtime_resume() when the
+	 * device was marked active to preserve its firmware power state.
+	 * Run the driver's bring-up path explicitly in that case.
+	 */
+	if (pm_runtime_active(dev)) {
+		ret = mvx_pm_runtime_resume(dev);
+		if (ret)
+			goto free_ctx;
+	}
+#endif
+
 	mvx_dvfs_init(dev);
 
 	ret = mvx_pm_runtime_get_sync(ctx->dev);
@@ -329,7 +350,8 @@ static int mvx_dev_probe(struct device *dev, struct resource *iores, struct reso
 	ctx->client_ops.print_debug = print_debug;
 	ctx->client_ops.wait_session_idle = wait_session_idle;
 
-	clk_set_rate(ctx->clock, 1000000000);
+	if (ctx->clock)
+		clk_set_rate(ctx->clock, MVX_DEFAULT_CLOCK_RATE);
 
 	/* Create if context. */
 	ctx->if_ops = mvx_if_create(dev, &ctx->client_ops, ctx);
@@ -448,7 +470,7 @@ static int mvx_dev_remove(struct mvx_dev_ctx *ctx)
 
 static int mvx_pdev_probe(struct platform_device *pdev)
 {
-	struct resource iores;
+	struct resource *iores;
 	struct resource irqres;
 	int irq;
 	int ret;
@@ -456,26 +478,31 @@ static int mvx_pdev_probe(struct platform_device *pdev)
 	MVX_LOG_PRINT(&mvx_log_dev, MVX_LOG_INFO, "probe");
 
 	/* Get resource. */
-	ret = of_address_to_resource(pdev->dev.of_node, 0, &iores);
-	if (ret != 0) {
-		MVX_LOG_PRINT(&mvx_log_dev, MVX_LOG_ERROR, "Failed to get address of resource. ret=%d.", ret);
-		return ret;
-	}
+	iores = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!iores)
+		return dev_err_probe(&pdev->dev, -ENODEV,
+				     "failed to get MMIO resource\n");
 
 	irq = platform_get_irq(pdev, 0);
-
-	if (irq < 0) {
-		MVX_LOG_PRINT(&mvx_log_dev, MVX_LOG_ERROR, "Failed to get IRQ resource.");
-		return -EINVAL;
-	}
+	if (irq < 0)
+		return dev_err_probe(&pdev->dev, irq,
+				     "failed to get IRQ resource\n");
 
 	irqres.start = irq;
 	irqres.end = irq;
 	irqres.flags = 0;
 
+	/* Preserve the power state discovered by the ACPI core at enumeration. */
+	if (has_acpi_companion(&pdev->dev) && acpi_dev_state_d0(&pdev->dev)) {
+		ret = pm_runtime_set_active(&pdev->dev);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to set initial runtime PM state\n");
+	}
+
 	pm_runtime_enable(&pdev->dev);
 
-	ret = mvx_dev_probe(&pdev->dev, &iores, &irqres);
+	ret = mvx_dev_probe(&pdev->dev, iores, &irqres);
 	if (ret != 0)
 		pm_runtime_disable(&pdev->dev);
 
@@ -643,6 +670,12 @@ static const struct of_device_id mvx_dev_match_table[] = {
 	{ { 0 } }
 };
 
+static const struct acpi_device_id mvx_dev_acpi_match[] = {
+	{ "SPMT0014", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, mvx_dev_acpi_match);
+
 static struct platform_driver mvx_dev_driver = {
 	.probe                  = mvx_pdev_probe,
 	.remove                 = mvx_pdev_remove,
@@ -650,6 +683,7 @@ static struct platform_driver mvx_dev_driver = {
 		.name           = MVX_DEV_NAME,
 		.owner          = THIS_MODULE,
 		.of_match_table = mvx_dev_match_table,
+		.acpi_match_table = ACPI_PTR(mvx_dev_acpi_match),
 #ifdef CONFIG_PM
 		.pm             = &mvx_dev_pm_ops
 #endif /* CONFIG_PM */
