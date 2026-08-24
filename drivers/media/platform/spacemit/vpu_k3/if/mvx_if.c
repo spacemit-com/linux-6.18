@@ -132,7 +132,8 @@ struct mvx_if_ops *mvx_if_create(struct device *dev, struct mvx_client_ops *clie
 	dma_set_max_seg_size(dev, SZ_2G);
 
 #if (KERNEL_VERSION(4, 1, 0) <= LINUX_VERSION_CODE) && IS_ENABLED(CONFIG_OF)
-	of_dma_configure(dev, dev->of_node, true);
+	if (dev->of_node)
+		of_dma_configure(dev, dev->of_node, true);
 #endif
 
 	/* Create device context and store pointer in device private data. */
