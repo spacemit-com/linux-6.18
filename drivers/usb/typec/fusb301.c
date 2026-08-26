@@ -1003,6 +1003,7 @@ static int fusb301_typec_port_probe(struct fusb301_chip *chip)
 	cap->revision = USB_TYPEC_REV_1_1;
 	cap->ops = &fusb301_ops;
 	cap->driver_data = chip;
+	cap->orientation_aware = 1;
 
 	chip->port = typec_register_port(dev, cap);
 	if (IS_ERR(chip->port)) {
