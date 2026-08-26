@@ -116,6 +116,8 @@ static int pvr_device_clk_init(struct pvr_device *pvr_dev)
 		err = device_property_read_u32(dev, "clock-frequency", &core_clock_rate);
 		if (err)
 			return dev_err_probe(dev, err, "failed to get core clock rate\n");
+		if (!core_clock_rate)
+			return dev_err_probe(dev, -EINVAL, "invalid core clock rate\n");
 	}
 
 	sys_clk = devm_clk_get_optional(dev, "sys");
@@ -667,14 +669,7 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_device_gpu_fini;
 
-	/*
-	 * Suspend the device synchronously here rather than relying on the
-	 * autosuspend idle callback. The FW is left in the ACTIVE power state
-	 * right after booting, so pvr_power_device_idle() would return -EBUSY,
-	 * deferring the autosuspend forever and leaving the GPU powered on until
-	 * the first job is submitted.
-	 */
-	pm_runtime_put_sync_suspend(dev);
+	pm_runtime_put(dev);
 
 	return 0;
 
