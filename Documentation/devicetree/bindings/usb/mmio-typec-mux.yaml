@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/mmio-typec-mux.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MMIO register based USB Type-C orientation switch
+
+maintainers:
+  - Junzhong Pan <junzhong.pan@spacemit.com>
+
+description:
+  In USB Type-C applications the orientation-dependent signals need to be
+  connected, disconnected and swapped depending on the altmode and
+  orientation. Some SoCs do this with a bit-field in a system control
+  (PMU/GRF) register instead of GPIOs. This binding describes such register
+  fields.
+
+properties:
+  compatible:
+    const: mmio-typec-mux
+
+  reg:
+    maxItems: 1
+    description: The register holding the orientation field.
+
+  mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Bit mask of the orientation field within the register. Must be non-zero.
+
+  none:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Value applied to the orientation field for TYPEC_ORIENTATION_NONE.
+      Defaults to the value of normal when absent.
+
+  normal:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Value applied to the orientation field for TYPEC_ORIENTATION_NORMAL.
+
+  reverse:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Value applied to the orientation field for TYPEC_ORIENTATION_REVERSE.
+
+  orientation-switch: true
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description:
+      A port node to link the orientation switch to a TypeC connector for
+      the purpose of handling orientation switching.
+
+required:
+  - compatible
+  - reg
+  - mask
+  - normal
+  - reverse
+  - orientation-switch
+  - port
+
+allOf:
+  - $ref: usb-switch.yaml#
+  - $ref: usb-switch-ports.yaml#
+
+additionalProperties: false
+
+examples:
+  - |
+    tcpc@25 {
+        compatible = "onsemi,fusb301";
+        reg = <0x25>;
+
+        connector {
+            compatible = "usb-c-connector";
+
+            ports {
+                #address-cells = <1>;
+                #size-cells = <0>;
+
+                port@1 {
+                    reg = <1>;
+                    ep: endpoint {
+                        remote-endpoint = <&switch_ep>;
+                    };
+                };
+            };
+        };
+    };
+
+    orientation-switch@d4282910 {
+        compatible = "mmio-typec-mux";
+        reg = <0xd4282910 0x4>;
+
+        mask = <0x18>;
+        normal = <0x08>;
+        reverse = <0x18>;
+
+        orientation-switch;
+
+        port {
+            switch_ep: endpoint {
+                remote-endpoint = <&ep>;
+            };
+        };
+    };
+...
