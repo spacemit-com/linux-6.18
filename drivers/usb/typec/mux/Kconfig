@@ -95,4 +95,12 @@ config TYPEC_MUX_WCD939X_USBSS
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named wcd939x-usbss.
 
+config TYPEC_MUX_MMIO
+	tristate "MMIO register based USB Type-C orientation switch driver"
+	help
+	  Some SoCs route the USB Type-C orientation switch signals depending
+	  on the cable orientation through a bit-field in a system control
+	  (PMU/GRF) register instead of GPIOs.  The register field is described
+	  by the mask/normal/reverse device properties.
+
 endmenu
