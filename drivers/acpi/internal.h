@@ -26,6 +26,7 @@ static inline void acpi_pci_link_init(void) {}
 #endif
 void acpi_processor_init(void);
 void acpi_platform_init(void);
+bool acpi_pnp_match_device(acpi_handle handle);
 void acpi_pnp_init(void);
 void acpi_int340x_thermal_init(void);
 int acpi_sysfs_init(void);
