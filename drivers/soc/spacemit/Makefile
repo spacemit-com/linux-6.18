@@ -10,3 +10,5 @@ obj-$(CONFIG_SPACEMIT_SOCINFO) += spacemit-socinfo.o
 obj-$(CONFIG_SPACEMIT_SUSPEND_AFFINITY) += suspend/
 obj-$(CONFIG_SPACEMIT_POWERKEY_MONITOR) += pwrkey_monitor.o
 obj-$(CONFIG_SPACEMIT_DDR_BW) += ddr_bw.o
+obj-$(CONFIG_SPACEMIT_CLOCK_PROXY) += spacemit-clock-proxy.o
+obj-$(CONFIG_SPACEMIT_CLOCK_PROXY_RPMSG) += spacemit-clock-proxy-rpmsg.o

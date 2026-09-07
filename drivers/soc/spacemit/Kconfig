@@ -52,4 +52,26 @@ config SPACEMIT_DDR_BW
 	help
 	  Say y or m here to build the DDR bandwidth monitor driver.
 
+config SPACEMIT_CLOCK_PROXY
+	tristate "SpacemiT clock proxy service"
+	depends on SOC_SPACEMIT
+	depends on COMMON_CLK
+	depends on OF
+	help
+	  Expose SpacemiT clocks through a stable in-kernel proxy API.
+
+config SPACEMIT_CLOCK_PROXY_RPMSG
+	tristate "SpacemiT clock proxy RPMsg frontend"
+	depends on SPACEMIT_CLOCK_PROXY
+	depends on RPMSG
+	help
+	  Provide the SpacemiT clock proxy over an RPMsg service endpoint.
+
+config SPACEMIT_CLOCK_PROXY_DEBUGFS
+	bool "SpacemiT clock proxy debugfs test interface"
+	depends on SPACEMIT_CLOCK_PROXY
+	depends on DEBUG_FS
+	help
+	  Add a debugfs command interface for exercising the local clock proxy.
+
 source "drivers/soc/spacemit/v2d/Kconfig"
