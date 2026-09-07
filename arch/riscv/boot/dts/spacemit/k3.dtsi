@@ -439,6 +439,21 @@
 			#reset-cells = <1>;
 		};
 
+		spacemit_clock_proxy: clock-proxy {
+			compatible = "spacemit,clock-proxy";
+			spacemit,clock-providers = <&pll>, <&syscon_mpmu>,
+				<&syscon_apbc>, <&syscon_apmu>, <&syscon_dciu>,
+				<&syscon_rcpu_sysctrl>, <&syscon_rcpu_uartctrl>,
+				<&syscon_rcpu_i2sctrl>, <&syscon_rcpu_spictrl>,
+				<&syscon_rcpu_i2cctrl>, <&syscon_rpmu>,
+				<&syscon_rcpu_pwmctrl>, <&syscon_apbc2>;
+			spacemit,clock-provider-names = "pll", "mpmu", "apbc", "apmu",
+				"dciu", "rcpu-sysctrl", "rcpu-uartctrl", "rcpu-i2sctrl",
+				"rcpu-spictrl", "rcpu-i2cctrl", "rpmu", "rcpu-pwmctrl",
+				"apbc2";
+			status = "disabled";
+		};
+
 		syscon_gpio: syscon-gpio{
 			reg = <0x0 0xd4019000 0x0 0x800>;
 		};
