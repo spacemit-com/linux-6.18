@@ -871,16 +871,18 @@ static int h5_serdev_probe(struct serdev_device *serdev)
 	if (IS_ERR(h5->device_wake_gpio))
 		return PTR_ERR(h5->device_wake_gpio);
 
-	h5->host_wake_irq = of_irq_get(dev->of_node, 0);
+	h5->host_wake_irq = dev->of_node ? of_irq_get(dev->of_node, 0) : -ENODEV;
 	if (h5->host_wake_irq == -EPROBE_DEFER)
 		return -EPROBE_DEFER;
 	if (h5->host_wake_irq < 0)
 		h5->host_wake_irq = 0;
 
 	/* Get all regulators from DTS supply properties, optional */
-	h5->num_supplies = of_regulator_bulk_get_all(dev, dev->of_node, &h5->supplies);
-	if (h5->num_supplies < 0)
-		h5->num_supplies = 0;
+	if (dev->of_node) {
+		h5->num_supplies = of_regulator_bulk_get_all(dev, dev->of_node, &h5->supplies);
+		if (h5->num_supplies < 0)
+			h5->num_supplies = 0;
+	}
 
 	return hci_uart_register_device_priv(&h5->serdev_hu, &h5p,
 					     h5->vnd->sizeof_priv);
@@ -1186,6 +1188,7 @@ static const struct acpi_device_id h5_acpi_match[] = {
 #ifdef CONFIG_BT_HCIUART_RTL
 	{ "OBDA0623", (kernel_ulong_t)&h5_data_rtl8723bs },
 	{ "OBDA8723", (kernel_ulong_t)&h5_data_rtl8723bs },
+	{ "OBDA8852", (kernel_ulong_t)&h5_data_rtl8822cs },
 #endif
 	{ },
 };
