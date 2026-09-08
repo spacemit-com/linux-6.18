@@ -74,4 +74,28 @@ config SPACEMIT_CLOCK_PROXY_DEBUGFS
 	help
 	  Add a debugfs command interface for exercising the local clock proxy.
 
+config SPACEMIT_RESET_PROXY
+	tristate "SpacemiT reset proxy service"
+	depends on SOC_SPACEMIT
+	depends on OF
+	depends on OF_DYNAMIC
+	depends on RESET_CONTROLLER
+	depends on RESET_SPACEMIT
+	help
+	  Expose SpacemiT reset controllers through a stable in-kernel API.
+
+config SPACEMIT_RESET_PROXY_RPMSG
+	tristate "SpacemiT reset proxy RPMsg frontend"
+	depends on SPACEMIT_RESET_PROXY
+	depends on RPMSG
+	help
+	  Provide the SpacemiT reset proxy over an RPMsg service endpoint.
+
+config SPACEMIT_RESET_PROXY_DEBUGFS
+	bool "SpacemiT reset proxy debugfs test interface"
+	depends on SPACEMIT_RESET_PROXY
+	depends on DEBUG_FS
+	help
+	  Add a debugfs command interface for exercising the local reset proxy.
+
 source "drivers/soc/spacemit/v2d/Kconfig"
