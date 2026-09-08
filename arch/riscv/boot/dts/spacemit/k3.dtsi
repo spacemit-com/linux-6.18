@@ -454,6 +454,21 @@
 			status = "disabled";
 		};
 
+		spacemit_reset_proxy: reset-proxy {
+			compatible = "spacemit,reset-proxy";
+			resets = <&syscon_mpmu 0>, <&syscon_apbc 0>,
+				<&syscon_apmu 0>, <&syscon_dciu 0>,
+				<&syscon_rcpu_sysctrl 0>, <&syscon_rcpu_uartctrl 0>,
+				<&syscon_rcpu_i2sctrl 0>, <&syscon_rcpu_spictrl 0>,
+				<&syscon_rcpu_i2cctrl 0>, <&syscon_rpmu 0>,
+				<&syscon_rcpu_pwmctrl 0>, <&syscon_apbc2 0>;
+			reset-names = "mpmu", "apbc", "apmu", "dciu",
+				"rcpu-sysctrl", "rcpu-uartctrl", "rcpu-i2sctrl",
+				"rcpu-spictrl", "rcpu-i2cctrl", "rpmu", "rcpu-pwmctrl",
+				"apbc2";
+			status = "disabled";
+		};
+
 		syscon_gpio: syscon-gpio{
 			reg = <0x0 0xd4019000 0x0 0x800>;
 		};
