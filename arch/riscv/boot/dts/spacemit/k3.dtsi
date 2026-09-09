@@ -2163,6 +2163,7 @@
 
 		hwspinlock: hwspin@cac91c00 {
 			compatible = "spacemit,hwspinlock";
+			#hwlock-cells = <1>;
 			reg = <0x0 0xcac91c00 0x0 0x100>;
 			status = "disabled";
 		};
