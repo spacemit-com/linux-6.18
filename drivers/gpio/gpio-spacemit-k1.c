@@ -14,13 +14,18 @@
 #include <linux/irq.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/msi.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/version.h>
+
+#include <asm/sbi.h>
+#include <asm/smp.h>
 
 /* register offset structure */
 struct spacemit_gpio_reg_offsets {
@@ -90,10 +95,25 @@ static const u32 k1_bank_offsets[] = { 0x0, 0x4, 0x8, 0x100 };
 static const u32 k3_bank_offsets[] = { 0x0, 0x40, 0x80, 0x100 };
 
 /*
- * Use raw spinlock so the regmap can be accessed from irq chip callbacks
- * (irq_set_type, irq_mask, irq_unmask, irq_ack) which run in atomic context
- * on PREEMPT_RT where regular spinlock_t becomes a sleeping rt_spin_lock.
+ * GPIO M-mode IRQ dispatcher vendor SBI function IDs.
+ *
+ * REGISTER_ROUTE:   a0=pin, a1=hartid, a2=eiid, a3=edge type
+ * UNREGISTER_ROUTE: a0=pin
+ * UPDATE_ROUTE:     a0=pin, a1=hartid, a2=eiid
  */
+#define K3_GPIO_SBI_REGISTER_ROUTE	0x100
+#define K3_GPIO_SBI_UNREGISTER_ROUTE	0x101
+#define K3_GPIO_SBI_UPDATE_ROUTE	0x103
+
+enum k3_gpio_irq_type {
+	K3_GPIO_IRQ_NONE = 0,
+	K3_GPIO_IRQ_RISING = 1,
+	K3_GPIO_IRQ_FALLING = 2,
+	K3_GPIO_IRQ_BOTH = 3,
+};
+
+
+/* Use a raw spinlock for regmap access from atomic irq chip callbacks. */
 static const struct regmap_config spacemit_gpio_regmap_config = {
 	.reg_bits        = 32,
 	.val_bits        = 32,
@@ -119,6 +139,25 @@ struct spacemit_gpio_bank {
 	u32 irq_falling_edge;
 };
 
+struct spacemit_gpio;
+
+/*
+ * Per-pin M-mode dispatcher route state: the IMSIC S-file vector allocated
+ * for the pin's IRQ consumer, and the local child IRQ it is forwarded to.
+ */
+struct spacemit_gpio_irq_route {
+	struct spacemit_gpio *sg;
+	unsigned int pin;
+	struct msi_map map;
+	unsigned int child_irq;
+	/* CPU and trigger type used by REGISTER_ROUTE during irq_startup. */
+	unsigned int cpu;
+	unsigned int irq_type;
+	/* Local IMSIC EIEx gate applied by the irq_mask/irq_unmask callbacks. */
+	bool msi_masked;
+	bool registered;
+};
+
 struct spacemit_gpio {
 	struct device *dev;
 	struct regmap *rm_gpio;
@@ -133,6 +172,7 @@ struct spacemit_gpio {
 	 */
 	struct gpio_chip gc;
 	bool unified;
+	struct spacemit_gpio_irq_route routes[SPACEMIT_NR_GPIOS_TOTAL];
 };
 
 /* Bank and in-bank bit for a unified-chip GPIO offset. */
@@ -340,12 +380,428 @@ static struct irq_chip spacemit_gpio_chip = {
 };
 
 /*
- * Only meaningful for the per-bank chips, where each bank is a separate
- * gpio_chip that a DT phandle can name. It is deliberately not installed on
- * the unified ACPI chip: there is a single chip covering all banks, so no
- * instance to select. Were it installed, the comparison below could never
- * match &sg->gc and would silently reject every lookup.
+ * M-mode dispatcher path: the physical GPIO interrupt is handled in M-mode,
+ * and a pin with an IRQ consumer registers a synthetic MSI route during
+ * irq_startup() and releases it in irq_shutdown().
  */
+
+static unsigned int spacemit_gpio_global_pin(struct spacemit_gpio_bank *gb,
+					     unsigned int offset)
+{
+	return spacemit_gpio_bank_index(gb) * SPACEMIT_NR_GPIOS_PER_BANK + offset;
+}
+
+static unsigned long spacemit_gpio_sbi_ext(void)
+{
+	return SBI_EXT_VENDOR_START +
+	       (riscv_cached_mvendorid(0) &
+		(SBI_EXT_VENDOR_END - SBI_EXT_VENDOR_START));
+}
+
+static int spacemit_gpio_sbi_call(unsigned long fid, unsigned long arg0,
+				  unsigned long arg1, unsigned long arg2,
+				  unsigned long arg3)
+{
+	struct sbiret ret;
+
+	ret = sbi_ecall(spacemit_gpio_sbi_ext(), fid, arg0, arg1, arg2,
+			arg3, 0, 0);
+	return ret.error ? sbi_err_map_linux_errno(ret.error) : 0;
+}
+
+static int spacemit_gpio_dispatcher_route_register(struct spacemit_gpio *sg,
+						   unsigned int pin,
+						   unsigned long hart,
+						   unsigned int eiid,
+						   unsigned int type)
+{
+	int ret;
+
+	ret = spacemit_gpio_sbi_call(K3_GPIO_SBI_REGISTER_ROUTE, pin, hart,
+				     eiid, type);
+	if (ret)
+		dev_err(sg->dev,
+			"GPIO%u dispatcher: REGISTER_ROUTE failed (hart=%lu eiid=%u type=%u): %d\n",
+			pin, hart, eiid, type, ret);
+	return ret;
+}
+
+static int spacemit_gpio_dispatcher_route_unregister(struct spacemit_gpio *sg,
+						     unsigned int pin)
+{
+	int ret;
+
+	ret = spacemit_gpio_sbi_call(K3_GPIO_SBI_UNREGISTER_ROUTE, pin, 0, 0, 0);
+	if (ret)
+		dev_warn_ratelimited(sg->dev,
+				     "GPIO%u dispatcher: UNREGISTER_ROUTE failed: %d;"
+				     " retaining route and MSI\n",
+				     pin, ret);
+	return ret;
+}
+
+static int spacemit_gpio_dispatcher_route_update(struct spacemit_gpio *sg,
+						 unsigned int pin,
+						 unsigned long hart,
+						 unsigned int eiid)
+{
+	int ret;
+
+	ret = spacemit_gpio_sbi_call(K3_GPIO_SBI_UPDATE_ROUTE, pin, hart,
+				     eiid, 0);
+	if (ret)
+		dev_err(sg->dev,
+			"GPIO%u dispatcher: UPDATE_ROUTE failed (hart=%lu eiid=%u): %d\n",
+			pin, hart, eiid, ret);
+	return ret;
+}
+
+static irqreturn_t spacemit_gpio_dispatcher_irq(int irq, void *dev_id)
+{
+	struct spacemit_gpio_irq_route *route = dev_id;
+
+	(void)irq;
+	/* The MSI vector is the S-file event forwarded by M-mode. */
+	handle_nested_irq(route->child_irq);
+	return IRQ_HANDLED;
+}
+
+static void spacemit_gpio_dispatcher_msi_write_msg(struct irq_data *d,
+						   struct msi_msg *msg)
+{
+	irq_data_get_msi_desc(d)->msg = *msg;
+}
+
+static void spacemit_gpio_dispatcher_msi_set_desc(msi_alloc_info_t *arg,
+						  struct msi_desc *desc)
+{
+	arg->desc = desc;
+	arg->hwirq = desc->msi_index;
+}
+
+/*
+ * Move the MSI vector, then retarget the OpenSBI route to the endpoint the
+ * vector landed on.
+ */
+static int spacemit_gpio_dispatcher_msi_set_affinity(struct irq_data *d,
+						     const struct cpumask *dest,
+						     bool force)
+{
+	struct spacemit_gpio_irq_route *route = irq_data_get_irq_handler_data(d);
+	const struct cpumask *effective;
+	struct msi_msg msg;
+	unsigned long hart;
+	unsigned int cpu;
+	int moved;
+
+	if (!route || route->map.index < 0)
+		return irq_chip_set_affinity_parent(d, dest, force);
+
+	/* The parent reports IRQ_SET_MASK_OK* on success, negative errno otherwise. */
+	moved = irq_chip_set_affinity_parent(d, dest, force);
+	if (moved < 0)
+		return moved;
+
+	effective = irq_get_effective_affinity_mask(route->map.virq);
+	if (!effective || cpumask_weight(effective) != 1)
+		return -EINVAL;
+	cpu = cpumask_first(effective);
+	if (cpu >= nr_cpu_ids || !cpu_online(cpu))
+		return -ENODEV;
+
+	/* Record the endpoint before the route check below. */
+	route->cpu = cpu;
+
+	if (route->registered) {
+		get_cached_msi_msg(route->map.virq, &msg);
+		hart = cpuid_to_hartid_map(cpu);
+		spacemit_gpio_dispatcher_route_update(route->sg, route->pin,
+						      hart, msg.data);
+	}
+
+	/* Report the parent's code so the core records the new affinity. */
+	return moved;
+}
+
+static const struct msi_domain_template spacemit_gpio_dispatcher_msi_template = {
+	.chip = {
+		.name = "GPIO-DISPATCHER-MSI",
+		.irq_mask = irq_chip_mask_parent,
+		.irq_unmask = irq_chip_unmask_parent,
+		.irq_write_msi_msg = spacemit_gpio_dispatcher_msi_write_msg,
+		.irq_set_affinity = spacemit_gpio_dispatcher_msi_set_affinity,
+	},
+	.ops = {
+		.set_desc = spacemit_gpio_dispatcher_msi_set_desc,
+	},
+	.info = {
+		.bus_token = DOMAIN_BUS_DEVICE_MSI,
+	},
+};
+
+static void spacemit_gpio_dispatcher_msi_remove(void *data)
+{
+	struct device *dev = data;
+
+	msi_remove_device_irq_domain(dev, MSI_DEFAULT_DOMAIN);
+}
+
+static int spacemit_gpio_dispatcher_irq_request_resources(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int offset = irqd_to_hwirq(d);
+	unsigned int pin = spacemit_gpio_global_pin(gb, offset);
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+	const struct cpumask *effective;
+	struct msi_msg msg;
+	unsigned int cpu;
+	int ret;
+
+	if (route->registered || route->map.index >= 0)
+		return -EBUSY;
+
+	route->sg = sg;
+	route->pin = pin;
+	route->map = (struct msi_map) { .index = -1 };
+	route->child_irq = 0;
+	route->cpu = 0;
+	route->msi_masked = false;
+	route->registered = false;
+
+	ret = gpiochip_irq_reqres(d);
+	if (ret)
+		return ret;
+
+	/* Keep the vector endpoint stable until irq_startup registers it. */
+	cpus_read_lock();
+
+	route->map = msi_domain_alloc_irq_at(sg->dev, MSI_DEFAULT_DOMAIN,
+					     MSI_ANY_INDEX, NULL, NULL);
+	if (route->map.index < 0) {
+		ret = route->map.index;
+		dev_err(sg->dev, "GPIO%u dispatcher: MSI allocation failed: %d\n",
+			pin, ret);
+		goto err_gpio;
+	}
+
+	route->child_irq = irq_find_mapping(gb->chip.gc.irq.domain, offset);
+	if (!route->child_irq) {
+		ret = -ENXIO;
+		dev_err(sg->dev, "GPIO%u dispatcher: no child IRQ mapping\n",
+			pin);
+		goto err_msi;
+	}
+
+	/* The synthetic MSI starts independently; the route is registered later. */
+	ret = request_threaded_irq(route->map.virq, NULL,
+				   spacemit_gpio_dispatcher_irq,
+				   IRQF_ONESHOT | IRQF_NOBALANCING,
+				   gb->chip.gc.label, route);
+	if (ret) {
+		dev_err(sg->dev,
+			"GPIO%u dispatcher: synthetic IRQ request failed: %d\n",
+			pin, ret);
+		goto err_msi;
+	}
+
+	effective = irq_get_effective_affinity_mask(route->map.virq);
+	if (!effective || cpumask_weight(effective) != 1) {
+		ret = -EINVAL;
+		dev_err(sg->dev, "GPIO%u dispatcher: no single effective CPU\n",
+			pin);
+		goto err_irq;
+	}
+	cpu = cpumask_first(effective);
+	if (cpu >= nr_cpu_ids || !cpu_online(cpu)) {
+		ret = -ENODEV;
+		dev_err(sg->dev, "GPIO%u dispatcher: effective CPU %u not online\n",
+			pin, cpu);
+		goto err_irq;
+	}
+
+	get_cached_msi_msg(route->map.virq, &msg);
+	route->cpu = cpu;
+	irq_set_handler_data(route->map.virq, route);
+	cpus_read_unlock();
+	return 0;
+
+err_irq:
+	free_irq(route->map.virq, route);
+err_msi:
+	irq_set_handler_data(route->map.virq, NULL);
+	msi_domain_free_irqs_range(sg->dev, MSI_DEFAULT_DOMAIN,
+				   route->map.index, route->map.index);
+	route->map = (struct msi_map) { .index = -1 };
+	route->child_irq = 0;
+	route->cpu = 0;
+err_gpio:
+	cpus_read_unlock();
+	gpiochip_irq_relres(d);
+	return ret;
+}
+
+static void spacemit_gpio_dispatcher_irq_release_resources(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+
+	/* Release local resources only after irq_shutdown() unregistered the route. */
+	cpus_read_lock();
+	if (route->registered) {
+		cpus_read_unlock();
+		dev_warn_ratelimited(sg->dev,
+				     "GPIO%u dispatcher: route remains registered; retaining local MSI\n",
+				     pin);
+		return;
+	}
+
+	if (route->map.index >= 0) {
+		free_irq(route->map.virq, route);
+		irq_set_handler_data(route->map.virq, NULL);
+		msi_domain_free_irqs_range(sg->dev, MSI_DEFAULT_DOMAIN,
+					   route->map.index, route->map.index);
+		route->map = (struct msi_map) { .index = -1 };
+		route->child_irq = 0;
+		route->cpu = 0;
+		route->msi_masked = false;
+		route->irq_type = K3_GPIO_IRQ_NONE;
+	}
+	cpus_read_unlock();
+	gpiochip_irq_relres(d);
+}
+
+static unsigned int spacemit_gpio_dispatcher_type(unsigned int type)
+{
+	if ((type & IRQ_TYPE_EDGE_BOTH) == IRQ_TYPE_EDGE_BOTH)
+		return K3_GPIO_IRQ_BOTH;
+	if (type & IRQ_TYPE_EDGE_RISING)
+		return K3_GPIO_IRQ_RISING;
+	if (type & IRQ_TYPE_EDGE_FALLING)
+		return K3_GPIO_IRQ_FALLING;
+	return K3_GPIO_IRQ_NONE;
+}
+
+static unsigned int spacemit_gpio_dispatcher_irq_startup(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+	struct msi_msg msg;
+	unsigned int type;
+	unsigned long hart;
+	int ret;
+
+	if (route->registered)
+		return 0;
+	if (route->map.index < 0)
+		return (unsigned int)-ENODEV;
+
+	type = spacemit_gpio_dispatcher_type(irqd_get_trigger_type(d));
+	if (type == K3_GPIO_IRQ_NONE)
+		type = route->irq_type;
+	if (type == K3_GPIO_IRQ_NONE) {
+		dev_err(sg->dev, "GPIO%u dispatcher: no edge trigger type\n", pin);
+		return (unsigned int)-EINVAL;
+	}
+
+	get_cached_msi_msg(route->map.virq, &msg);
+	hart = cpuid_to_hartid_map(route->cpu);
+	ret = spacemit_gpio_dispatcher_route_register(sg, pin, hart, msg.data,
+						      type);
+	if (ret)
+		return (unsigned int)ret;
+
+	route->irq_type = type;
+	route->registered = true;
+	return 0;
+}
+
+static void spacemit_gpio_dispatcher_irq_shutdown(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+
+	if (!route->registered)
+		return;
+
+	if (spacemit_gpio_dispatcher_route_unregister(sg, pin))
+		return;
+
+	route->registered = false;
+}
+
+/*
+ * Mask/unmask gate the local synthetic MSI through the template chip's parent
+ * IMSIC.
+ */
+static void spacemit_gpio_dispatcher_irq_mask(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+
+	if (route->map.index >= 0 && !route->msi_masked) {
+		disable_irq_nosync(route->map.virq);
+		route->msi_masked = true;
+	}
+}
+
+static void spacemit_gpio_dispatcher_irq_unmask(struct irq_data *d)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+
+	if (route->map.index >= 0 && route->msi_masked) {
+		enable_irq(route->map.virq);
+		route->msi_masked = false;
+	}
+}
+
+/* The GEDR status is acknowledged in M-mode before the synthetic MSI. */
+static void spacemit_gpio_dispatcher_irq_ack(struct irq_data *d)
+{
+}
+
+static int spacemit_gpio_dispatcher_irq_set_type(struct irq_data *d,
+						 unsigned int type)
+{
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, NULL);
+	struct spacemit_gpio *sg = gb->sg;
+	unsigned int pin = spacemit_gpio_global_pin(gb, irqd_to_hwirq(d));
+	struct spacemit_gpio_irq_route *route = &sg->routes[pin];
+	unsigned int irq_type = spacemit_gpio_dispatcher_type(type);
+
+	if (route->registered && route->irq_type != irq_type)
+		return -EOPNOTSUPP;
+
+	route->irq_type = irq_type;
+	return 0;
+}
+
+static struct irq_chip spacemit_gpio_dispatcher_irq_chip = {
+	.name		= "spacemit-gpio-dispatcher-irqchip",
+	.irq_startup	= spacemit_gpio_dispatcher_irq_startup,
+	.irq_shutdown	= spacemit_gpio_dispatcher_irq_shutdown,
+	.irq_ack	= spacemit_gpio_dispatcher_irq_ack,
+	.irq_mask	= spacemit_gpio_dispatcher_irq_mask,
+	.irq_unmask	= spacemit_gpio_dispatcher_irq_unmask,
+	.irq_set_type	= spacemit_gpio_dispatcher_irq_set_type,
+	.irq_print_chip	= spacemit_gpio_irq_print_chip,
+	.flags		= IRQCHIP_IMMUTABLE | IRQCHIP_SKIP_SET_WAKE,
+	.irq_request_resources = spacemit_gpio_dispatcher_irq_request_resources,
+	.irq_release_resources = spacemit_gpio_dispatcher_irq_release_resources,
+};
+
+/* Match a per-bank gpio_chip instance to its bank index. */
 static bool spacemit_of_node_instance_match(struct gpio_chip *gc, unsigned int i)
 {
 	struct spacemit_gpio_bank *gb = gpiochip_get_data(gc);
@@ -496,7 +952,7 @@ static int spacemit_gpio_add_unified(struct spacemit_gpio *sg, int irq)
 }
 
 static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
-				  int index, int irq)
+				  int index, int irq, bool dispatcher)
 {
 	struct spacemit_gpio_bank *gb = &sg->sgb[index];
 	struct gpio_chip *gc = &gb->chip.gc;
@@ -528,22 +984,29 @@ static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
 	girq->threaded		= true;
 	girq->handler		= handle_simple_irq;
 
-	gpio_irq_chip_set_chip(girq, &spacemit_gpio_chip);
+	if (dispatcher) {
+		gpio_irq_chip_set_chip(girq, &spacemit_gpio_dispatcher_irq_chip);
+	} else {
+		gpio_irq_chip_set_chip(girq, &spacemit_gpio_chip);
+	}
 
-	spacemit_gpio_init_bank_hw(gb);
+	if (!dispatcher) {
+		spacemit_gpio_init_bank_hw(gb);
 
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-					spacemit_gpio_irq_handler,
-					IRQF_ONESHOT | IRQF_SHARED,
-					gb->chip.gc.label, gb);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "failed to register IRQ\n");
+		/* Request the physical bank interrupt. */
+		ret = devm_request_threaded_irq(dev, irq, NULL,
+						spacemit_gpio_irq_handler,
+						IRQF_ONESHOT | IRQF_SHARED,
+						gb->chip.gc.label, gb);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "failed to register IRQ\n");
+	}
 
 	ret = devm_gpiochip_add_data(dev, gc, gb);
 	if (ret)
 		return ret;
 
-	/* Distuingish IRQ domain, for selecting threecells mode */
+	/* Select the wired IRQ domain token for three-cell GPIO specifiers. */
 	irq_domain_update_bus_token(girq->domain, DOMAIN_BUS_WIRED);
 
 	return 0;
@@ -558,7 +1021,8 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 	struct clk *core_clk, *bus_clk;
 	const struct spacemit_gpio_data *data;
 	void __iomem *base;
-	int i, irq, ret;
+	bool dispatcher;
+	int i, irq = 0, ret;
 
 	sg = devm_kzalloc(dev, sizeof(*sg), GFP_KERNEL);
 	if (!sg)
@@ -572,6 +1036,10 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL, "Unsupported compatible\n");
 
 	sg->data = data;
+
+	/* All routes start unallocated (map.index is a signed error/idx). */
+	for (i = 0; i < SPACEMIT_NR_GPIOS_TOTAL; i++)
+		sg->routes[i].map.index = -1;
 
 	/*
 	 * Create a private MMIO regmap with use_raw_spinlock instead of using
@@ -627,9 +1095,37 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 					     "Failed to get gpio edge regmap\n");
 	}
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	/* Dispatcher mode is an explicit DT opt-in. */
+	dispatcher = false;
+	dispatcher = !has_acpi_companion(dev) &&
+		     of_property_read_bool(np, "spacemit,m-mode-gpio-dispatcher");
+	if (dispatcher) {
+		if (sbi_probe_extension(spacemit_gpio_sbi_ext()) <= 0)
+			return dev_err_probe(dev, -ENODEV,
+					     "dispatcher SBI extension unavailable\n");
+		if (!dev_get_msi_domain(dev)) {
+			of_msi_configure(dev, dev->of_node);
+			if (!dev_get_msi_domain(dev))
+				return dev_err_probe(dev, -ENODEV,
+						     "dispatcher: no MSI parent\n");
+		}
+		if (!msi_create_device_irq_domain(dev, MSI_DEFAULT_DOMAIN,
+						  &spacemit_gpio_dispatcher_msi_template,
+						  SPACEMIT_NR_GPIOS_TOTAL, sg, sg))
+			return dev_err_probe(dev, -ENODEV,
+					     "failed to create GPIO dispatcher MSI domain\n");
+
+		ret = devm_add_action_or_reset(dev,
+					       spacemit_gpio_dispatcher_msi_remove, dev);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to register dispatcher MSI cleanup\n");
+	}
+	if (!dispatcher) {
+		irq = platform_get_irq(pdev, 0);
+		if (irq < 0)
+			return irq;
+	}
 
 	/*
 	 * ACPI firmware enables the controller clocks itself and exposes no
@@ -660,7 +1156,7 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 		return spacemit_gpio_add_unified(sg, irq);
 
 	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
-		ret = spacemit_gpio_add_bank(sg, i, irq);
+		ret = spacemit_gpio_add_bank(sg, i, irq, dispatcher);
 		if (ret)
 			return ret;
 	}
