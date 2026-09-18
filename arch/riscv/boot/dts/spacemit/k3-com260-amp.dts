@@ -26,6 +26,29 @@
 		regulator-boot-on;
 		gpio = <&gpio 1 21 0>;
 	};
+
+	reserved-memory {
+		rtt0_amp_rsc_table: rtt0_amp_rsc_table@1c7000000 {
+			reg = <0x1 0xc7000000  0x0 0x1000>;
+			no-map;
+		};
+
+		rtt0_amp_vdev0vring0: vdev0vring0@c0865000 {
+			reg = <0x0 0xC0865000  0x0 0x3000>;
+			no-map;
+		};
+
+		rtt0_amp_vdev0vring1: vdev0vring1@c0862000 {
+			reg = <0x0 0xc0862000  0x0 0x3000>;
+			no-map;
+		};
+
+		rtt0_amp_vdev0buffer: vdev0buffer@1c7001000 {
+			compatible = "shared-dma-pool";
+			reg = <0x1 0xc7001000  0x0 0xff000>;
+			no-map;
+		};
+	};
 };
 
 &pinctrl {
