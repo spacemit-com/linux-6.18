@@ -287,7 +287,8 @@ static struct resource_table *spacemit_get_loaded_rsc_table(
 	of_phandle_iterator_init(&it, np, "memory-region", NULL, 0);
 	while (of_phandle_iterator_next(&it) == 0) {
 		if (strcmp(it.node->name, "rcpu0_rsc_table") &&
-		    strcmp(it.node->name, "rcpu1_rsc_table"))
+		    strcmp(it.node->name, "rcpu1_rsc_table") &&
+			strcmp(it.node->name, "rtt0_amp_rsc_table"))
 			continue;
 
 		rmem = of_reserved_mem_lookup(it.node);
@@ -711,7 +712,7 @@ static int spacemit_rproc_probe(struct platform_device *pdev)
 	struct spacemit_rproc *priv;
 	struct rproc *rproc;
 
-	if (!of_node_name_eq(np, "rcpu_rproc0")) {
+	if ((!of_node_name_eq(np, "rcpu_rproc0")) && (!of_node_name_eq(np, "rtt_amp_rproc"))) {
 #ifdef CONFIG_HIBERNATION
 		ret = spacemit_rproc_snap_rcop_init(dev);
 		if (ret)
@@ -794,7 +795,7 @@ err_mbox:
 	}
 err_hiber:
 #ifdef CONFIG_HIBERNATION
-	if (!of_node_name_eq(np, "rcpu_rproc0")) {
+	if ((!of_node_name_eq(np, "rcpu_rproc0")) && (!of_node_name_eq(np, "rtt_amp_rproc"))) {
 		unregister_syscore_ops(&spacemit_rcpu0_syscore_ops);
 		unregister_pm_notifier(&spacemit_rproc_pm_nb);
 		spacemit_rproc_regions_free();
@@ -842,7 +843,7 @@ static void spacemit_rproc_remove(struct platform_device *pdev)
 	ddata->rsc_table_ptr = NULL;
 
 #ifdef CONFIG_HIBERNATION
-	if (!of_node_name_eq(np, "rcpu_rproc0")) {
+	if ((!of_node_name_eq(np, "rcpu_rproc0")) && (!of_node_name_eq(np, "rtt_amp_rproc"))) {
 		unregister_syscore_ops(&spacemit_rcpu0_syscore_ops);
 		unregister_pm_notifier(&spacemit_rproc_pm_nb);
 		spacemit_rproc_regions_free();
