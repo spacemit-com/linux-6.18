@@ -17,6 +17,9 @@
 #include <linux/dmapool.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
+#include <linux/acpi.h>
+#include <linux/acpi_dma.h>
+#include <linux/property.h>
 #include <linux/of_dma.h>
 #include <linux/of.h>
 #include <linux/delay.h>
@@ -1155,6 +1158,8 @@ static void mmp_pdma_remove(struct platform_device *op)
 
 	if (op->dev.of_node)
 		of_dma_controller_free(op->dev.of_node);
+	else if (IS_ENABLED(CONFIG_DMA_ACPI) && has_acpi_companion(&op->dev))
+		acpi_dma_controller_free(&op->dev);
 
 	for (i = 0; i < pdev->dma_channels; i++) {
 		if (platform_get_irq(op, i) > 0)
@@ -1250,6 +1255,14 @@ static const struct of_device_id mmp_pdma_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, mmp_pdma_dt_ids);
 
+#if IS_ENABLED(CONFIG_ACPI)
+static const struct acpi_device_id mmp_pdma_acpi_ids[] = {
+	{ "SPMT0016", (kernel_ulong_t)&spacemit_k1_pdma_ops },
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, mmp_pdma_acpi_ids);
+#endif
+
 static struct dma_chan *mmp_pdma_dma_xlate(struct of_phandle_args *dma_spec,
 					   struct of_dma *ofdma)
 {
@@ -1264,6 +1277,32 @@ static struct dma_chan *mmp_pdma_dma_xlate(struct of_phandle_args *dma_spec,
 
 	return chan;
 }
+
+#if IS_ENABLED(CONFIG_DMA_ACPI)
+static struct dma_chan *mmp_pdma_acpi_xlate(struct acpi_dma_spec *dma_spec,
+						    struct acpi_dma *adma)
+{
+	struct mmp_pdma_device *pdev = dev_get_drvdata(adma->dev);
+	struct dma_chan *chan;
+
+	if (dma_spec->dev != pdev->dev || dma_spec->slave_id < 0)
+		return NULL;
+
+	chan = dma_get_any_slave_channel(&pdev->device);
+	if (!chan)
+		return NULL;
+
+	to_mmp_pdma_chan(chan)->drcmr = dma_spec->slave_id;
+
+	return chan;
+}
+#else
+static struct dma_chan *mmp_pdma_acpi_xlate(struct acpi_dma_spec *dma_spec,
+					    struct acpi_dma *adma)
+{
+	return NULL;
+}
+#endif
 
 static void mmp_pdma_reset_control_assert(void *data)
 {
@@ -1312,21 +1351,18 @@ static int mmp_pdma_probe(struct platform_device *op)
 			return ret;
 	}
 
-	pdev->ops = of_device_get_match_data(&op->dev);
+	pdev->ops = device_get_match_data(&op->dev);
 	if (!pdev->ops)
 		return -ENODEV;
 
-	if (pdev->dev->of_node) {
-		/* Parse new and deprecated dma-channels properties */
-		if (of_property_read_u32(pdev->dev->of_node, "dma-channels",
-					 &dma_channels))
-			of_property_read_u32(pdev->dev->of_node, "#dma-channels",
-					     &dma_channels);
-	} else if (pdata && pdata->dma_channels) {
+	if (device_property_read_u32(&op->dev, "dma-channels", &dma_channels) &&
+	    op->dev.of_node)
+		device_property_read_u32(&op->dev, "#dma-channels", &dma_channels);
+
+	if (!dma_channels && pdata && pdata->dma_channels)
 		dma_channels = pdata->dma_channels;
-	} else {
+	if (!dma_channels)
 		dma_channels = 32;	/* default 32 channel */
-	}
 	pdev->dma_channels = dma_channels;
 
 	for (i = 0; i < dma_channels; i++) {
@@ -1388,6 +1424,13 @@ static int mmp_pdma_probe(struct platform_device *op)
 		return ret;
 	}
 
+	/*
+	 * Publish pdev before registering the controller: the ACPI xlate
+	 * callback resolves it through dev_get_drvdata() and may be invoked
+	 * as soon as the controller is added to the lookup list.
+	 */
+	platform_set_drvdata(op, pdev);
+
 	if (op->dev.of_node) {
 		/* Device-tree DMA controller registration */
 		ret = of_dma_controller_register(op->dev.of_node,
@@ -1397,9 +1440,19 @@ static int mmp_pdma_probe(struct platform_device *op)
 			dma_async_device_unregister(&pdev->device);
 			return ret;
 		}
+	} else if (IS_ENABLED(CONFIG_DMA_ACPI) && has_acpi_companion(&op->dev)) {
+		ret = acpi_dma_controller_register(&op->dev,
+						   mmp_pdma_acpi_xlate, NULL);
+		if (ret) {
+			dev_err(&op->dev, "acpi_dma_controller_register failed: %d\n", ret);
+			dma_async_device_unregister(&pdev->device);
+			return ret;
+		}
+	} else {
+		dev_err(pdev->device.dev, "unable to register controller\n");
+		return -EINVAL;
 	}
 
-	platform_set_drvdata(op, pdev);
 	dev_info(pdev->device.dev, "initialized %d channels\n", dma_channels);
 	return 0;
 }
@@ -1446,6 +1499,7 @@ static struct platform_driver mmp_pdma_driver = {
 		.pm	= &mmp_pdma_pm_ops,
 #endif
 		.of_match_table = mmp_pdma_dt_ids,
+		.acpi_match_table = ACPI_PTR(mmp_pdma_acpi_ids),
 	},
 	.id_table	= mmp_pdma_id_table,
 	.probe		= mmp_pdma_probe,
