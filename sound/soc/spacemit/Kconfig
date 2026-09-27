@@ -20,4 +20,11 @@ config SND_SOC_K3_RI2S
 	  Say Y or M if you want to add support RI2S driver for
 	  K3 RI2S controller.
 
+config SND_SOC_K3_ACPI_CARD
+	tristate "K3 ACPI audio card"
+	depends on ACPI
+	help
+	  Say Y or M if you want to add support for the SpacemiT
+	  ACPI audio card.
+
 endmenu

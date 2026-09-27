@@ -6,3 +6,4 @@ snd-soc-k3-ri2s-y := k3_ri2s.o
 
 obj-$(CONFIG_SND_SOC_K1_I2S) += snd-soc-k1-i2s.o
 obj-$(CONFIG_SND_SOC_K3_RI2S) += snd-soc-k3-ri2s.o
+obj-$(CONFIG_SND_SOC_K3_ACPI_CARD) += snd-card-k3-acpi.o
