@@ -17,6 +17,8 @@
 #include <linux/genalloc.h>
 #include <linux/of_device.h>
 #include <linux/of_dma.h>
+#include <linux/acpi.h>
+#include <linux/acpi_dma.h>
 #include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/bitfield.h>
@@ -634,6 +636,26 @@ static struct dma_chan *adma_dma_xlate(struct of_phandle_args *dma_spec,
 	return chan;
 }
 
+#ifdef CONFIG_DMA_ACPI
+static struct dma_chan *adma_acpi_xlate(struct acpi_dma_spec *dma_spec,
+					struct acpi_dma *adma)
+{
+	struct adma_dev *adev = dev_get_drvdata(adma->dev);
+	u32 idx = dma_spec->slave_id;
+
+	if (idx >= adev->dma_channels)
+		return NULL;
+
+	return dma_get_slave_channel(&adev->phy[idx].vchan->chan);
+}
+#else
+static struct dma_chan *adma_acpi_xlate(struct acpi_dma_spec *dma_spec,
+					struct acpi_dma *adma)
+{
+	return NULL;
+}
+#endif
+
 static int clear_chan_irq(struct adma_pchan *phy)
 {
 	u32 status = adma_ch_read_reg(phy, ISR);
@@ -736,11 +758,16 @@ static const struct of_device_id adma_id_table[] = {
 	{},
 };
 
+static const struct acpi_device_id adma_acpi_ids[] = {
+	{ "SPMT0019", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, adma_acpi_ids);
+
 static int adma_probe(struct platform_device *pdev)
 {
 	struct adma_dev *adev;
 	struct device *dev;
-	const struct of_device_id *of_id;
 	int dma_channels = 0;
 	int i, ret, irq = 0;
 	int channel_count;
@@ -749,11 +776,6 @@ static int adma_probe(struct platform_device *pdev)
 		DMA_SLAVE_BUSWIDTH_1_BYTE | DMA_SLAVE_BUSWIDTH_2_BYTES |
 		DMA_SLAVE_BUSWIDTH_3_BYTES | DMA_SLAVE_BUSWIDTH_4_BYTES;
 
-	of_id = of_match_device(adma_id_table, &pdev->dev);
-	if (!of_id) {
-		dev_err(&pdev->dev, "Unable to match OF ID\n");
-		return -ENODEV;
-	}
 
 	dev = &pdev->dev;
 	adev = devm_kzalloc(dev, sizeof(*adev), GFP_KERNEL);
@@ -762,30 +784,37 @@ static int adma_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 	adev->dev = dev;
-	adev->base = devm_platform_ioremap_resource_byname(pdev, "adma_reg");
+	if (dev->of_node)
+		adev->base = devm_platform_ioremap_resource_byname(pdev, "adma_reg");
+	else
+		adev->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(adev->base))
-		return PTR_ERR(adev->base);
+		return dev_err_probe(&pdev->dev, PTR_ERR(adev->base), "failed to map adma_reg\n");
 
-	ret = of_property_match_string(dev->of_node, "reg-names", "buf_addr");
-	if (ret < 0) {
-		dev_err(&pdev->dev, "can't find buf_addr\n");
-		return -EINVAL;
+	if (dev->of_node) {
+		ret = of_property_match_string(dev->of_node, "reg-names", "buf_addr");
+		if (ret < 0) {
+			dev_err(&pdev->dev, "can't find buf_addr\n");
+			return -EINVAL;
+		}
+		adev->desc_base = devm_platform_get_and_ioremap_resource(pdev, ret, &res);
+	} else {
+		adev->desc_base = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(adev->desc_base))
+			return dev_err_probe(&pdev->dev, PTR_ERR(adev->desc_base),
+					     "failed to map desc buf addr\n");
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 	}
-	adev->desc_base = devm_platform_get_and_ioremap_resource(pdev, ret, &res);
 	if (IS_ERR(adev->desc_base))
 		return dev_err_probe(&pdev->dev, PTR_ERR(adev->desc_base), "failed to map desc buf addr\n");
 	adev->desc_addr = res->start;
 	adev->desc_size = res->end - res->start + 1;
 
-	if (dev->of_node) {
-		/* Parse dma-channels properties */
-		if (of_property_read_u32(dev->of_node, "dma-channels",
-					&dma_channels))
-			of_property_read_u32(dev->of_node, "#dma-channels",
-					&dma_channels);
-	} else {
-		dma_channels = 2;
-	}
+	if (device_property_read_u32(dev, "dma-channels", &dma_channels) &&
+	    dev->of_node)
+		device_property_read_u32(dev, "#dma-channels", &dma_channels);
+	if (!dma_channels)
+		return dev_err_probe(dev, -EINVAL, "invalid dma-channels\n");
 	adev->dma_channels = dma_channels;
 
 	adev->phy = devm_kcalloc(dev, dma_channels, sizeof(*adev->phy),
@@ -794,14 +823,14 @@ static int adma_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	/* Configure rpmsg for channels before initializing them */
-	channel_count = of_property_count_u32_elems(dev->of_node, "rpmsg-channels");
+	channel_count = device_property_count_u32(&pdev->dev, "rpmsg-channels");
 	if (channel_count > 0) {
 		const char **service_names;
 		u32 *channels;
 		int service_count, j;
 
 		/* Validate rpmsg-service property */
-		service_count = of_property_count_strings(dev->of_node, "rpmsg-services");
+		service_count = device_property_read_string_array(&pdev->dev, "rpmsg-services", NULL, 0);
 		if (service_count != channel_count) {
 			dev_err(dev, "rpmsg-services count (%d) must match rpmsg-channels count (%d)\n",
 				service_count, channel_count);
@@ -815,16 +844,14 @@ static int adma_probe(struct platform_device *pdev)
 			return -ENOMEM;
 
 		/* Read service names and channel indices */
-		for (j = 0; j < channel_count; j++) {
-			ret = of_property_read_string_index(dev->of_node, "rpmsg-services",
-							     j, &service_names[j]);
-			if (ret) {
-				dev_err(dev, "failed to read rpmsg-service[%d]\n", j);
-				return ret;
-			}
+		ret = device_property_read_string_array(&pdev->dev, "rpmsg-services",
+							 service_names, channel_count);
+		if (ret < 0) {
+			dev_err(dev, "failed to read rpmsg-services\n");
+			return ret;
 		}
 
-		ret = of_property_read_u32_array(dev->of_node, "rpmsg-channels",
+		ret = device_property_read_u32_array(&pdev->dev, "rpmsg-channels",
 						  channels, channel_count);
 		if (ret) {
 			dev_err(dev, "failed to read rpmsg-channels\n");
@@ -904,13 +931,20 @@ static int adma_probe(struct platform_device *pdev)
 	adev->device.src_addr_widths = widths;
 	adev->device.dst_addr_widths = widths;
 	adev->device.directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
-	dma_set_mask(adev->dev, adev->dev->coherent_dma_mask);
+	/*
+	 * Under ACPI, adev->dev->coherent_dma_mask defaults to DMA_BIT_MASK(32),
+	 * but the RAM of Spacemit SoC sits above 4 GiB.  That makes the software
+	 * descriptor pool allocation fail, so widen the mask to 64-bit.
+	 */
+	dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(64));
 
 	ret = dma_async_device_register(&adev->device);
 	if (ret) {
 		dev_err(adev->device.dev, "unable to register\n");
 		return ret;
 	}
+
+	platform_set_drvdata(pdev, adev);
 
 	if (pdev->dev.of_node) {
 		ret = of_dma_controller_register(pdev->dev.of_node,
@@ -920,9 +954,15 @@ static int adma_probe(struct platform_device *pdev)
 			dma_async_device_unregister(&adev->device);
 			return ret;
 		}
+	} else if (IS_ENABLED(CONFIG_DMA_ACPI) && has_acpi_companion(&pdev->dev)) {
+		ret = acpi_dma_controller_register(dev, adma_acpi_xlate, NULL);
+		if (ret < 0) {
+			dev_err(dev, "acpi_dma_controller_register failed\n");
+			dma_async_device_unregister(&adev->device);
+			return ret;
+		}
 	}
 
-	platform_set_drvdata(pdev, adev);
 	return 0;
 }
 
@@ -933,6 +973,8 @@ static void adma_remove(struct platform_device *pdev)
 
 	if (pdev->dev.of_node)
 		of_dma_controller_free(pdev->dev.of_node);
+	else if (IS_ENABLED(CONFIG_DMA_ACPI) && has_acpi_companion(&pdev->dev))
+		acpi_dma_controller_free(&pdev->dev);
 
 	dma_async_device_unregister(&adev->device);
 
@@ -961,6 +1003,7 @@ static struct platform_driver adma_driver = {
 	.driver	= {
 		.name	= "k3-adma",
 		.of_match_table	= adma_id_table,
+		.acpi_match_table = ACPI_PTR(adma_acpi_ids),
 	},
 	.probe	= adma_probe,
 	.remove	= adma_remove,
