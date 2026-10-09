@@ -350,6 +350,38 @@ void imsic_vector_force_move_cleanup(struct imsic_vector *vec)
 	raw_spin_unlock_irqrestore(&lpriv->lock, flags);
 }
 
+bool imsic_vector_try_complete_move(struct imsic_vector *vec)
+{
+	struct imsic_local_priv *lpriv;
+	struct imsic_vector *mvec;
+	unsigned long flags;
+	bool complete = true;
+
+	lpriv = per_cpu_ptr(imsic->lpriv, vec->cpu);
+	if (WARN_ON_ONCE(&lpriv->vectors[vec->local_id] != vec))
+		return false;
+
+	raw_spin_lock_irqsave(&lpriv->lock, flags);
+
+	mvec = READ_ONCE(vec->move_prev);
+	if (mvec) {
+		/*
+		 * The source CPU may have released the old vector already and
+		 * another IRQ may own that slot by now, in which case move_next
+		 * does not refer to @vec anymore. Only a link which still points
+		 * back to @vec is an outstanding move of this IRQ.
+		 */
+		if (READ_ONCE(mvec->move_next) == vec)
+			complete = false;
+		else
+			WRITE_ONCE(vec->move_prev, NULL);
+	}
+
+	raw_spin_unlock_irqrestore(&lpriv->lock, flags);
+
+	return complete;
+}
+
 static bool imsic_vector_move_update(struct imsic_local_priv *lpriv,
 				     struct imsic_vector *vec, bool is_old_vec,
 				     bool new_enable, struct imsic_vector *move_vec)
@@ -488,15 +520,46 @@ struct imsic_vector *imsic_vector_alloc_range(unsigned int base_irq,
 	struct imsic_local_priv *lpriv;
 	struct imsic_vector *vec;
 	unsigned long flags;
-	unsigned int cpu, i;
+	unsigned int cpu, i, mapped_cpu = 0;
 	int local_id;
 
+	/*
+	 * Try the whole mask first so that a batched allocation keeps using
+	 * matrix_find_best_cpu() and stays balanced across the allowed CPUs.
+	 * Walking the CPUs one by one unconditionally would always pick the
+	 * lowest numbered CPU with a large enough aligned hole, so every
+	 * batched allocation would be pushed onto the same CPU, fragment its
+	 * matrix and make later range allocations fail.
+	 *
+	 * matrix_find_best_cpu() only looks at the number of free vectors, so
+	 * the CPU it picks may not have a large enough aligned hole while
+	 * another allowed CPU does. Walk the allowed CPUs only when the
+	 * balanced choice cannot satisfy the alignment, otherwise a Multi-MSI
+	 * group would fail to migrate away from an outgoing CPU even though a
+	 * suitable target exists.
+	 */
 	raw_spin_lock_irqsave(&imsic->matrix_lock, flags);
-	local_id = irq_matrix_alloc_range(imsic->matrix, mask, false,
-					  nr_irqs, align_order, &cpu);
+	local_id = irq_matrix_alloc_range(imsic->matrix, mask, false, nr_irqs,
+					  align_order, &mapped_cpu);
 	raw_spin_unlock_irqrestore(&imsic->matrix_lock, flags);
+
+	if (local_id < 0) {
+		for_each_cpu(cpu, mask) {
+			raw_spin_lock_irqsave(&imsic->matrix_lock, flags);
+			local_id = irq_matrix_alloc_range(imsic->matrix,
+							  cpumask_of(cpu), false,
+							  nr_irqs, align_order,
+							  &mapped_cpu);
+			raw_spin_unlock_irqrestore(&imsic->matrix_lock, flags);
+			if (local_id >= 0)
+				break;
+		}
+	}
+
 	if (local_id < 0)
 		return NULL;
+
+	cpu = mapped_cpu;
 
 	lpriv = per_cpu_ptr(imsic->lpriv, cpu);
 	for (i = 0; i < nr_irqs; i++) {
@@ -620,6 +683,7 @@ static int __init imsic_matrix_init(void)
 	struct imsic_global_config *global = &imsic->global;
 
 	raw_spin_lock_init(&imsic->matrix_lock);
+	raw_spin_lock_init(&imsic->affinity_lock);
 	imsic->matrix = irq_alloc_matrix(global->nr_ids + 1,
 					 0, global->nr_ids + 1);
 	if (!imsic->matrix)
