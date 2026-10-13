@@ -111,6 +111,8 @@ static int spacemit_policy_notifier(struct notifier_block *nb,
 	cpu = cpumask_first(policy->related_cpus);
 	cpu_dev = get_cpu_device(cpu);
 	opp_table = _find_opp_table(cpu_dev);
+	if (IS_ERR(opp_table))
+		return NOTIFY_DONE;
 
 	if (policy->clk)
 		clk_put(policy->clk);
@@ -379,6 +381,9 @@ static struct notifier_block spacemit_platform_nb = {
 static int __init spacemit_processor_driver_init(void)
 {
        int ret;
+
+	if (!of_machine_is_compatible("spacemit,k3"))
+		return -ENODEV;
 
 	ret = cpufreq_register_notifier(&spacemit_processor_notifier_block, CPUFREQ_TRANSITION_NOTIFIER);
 	if (ret) {
