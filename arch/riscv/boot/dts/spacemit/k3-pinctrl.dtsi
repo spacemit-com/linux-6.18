@@ -2880,7 +2880,7 @@
 	};
 
 	cam0_2_cfg: cam0-2-cfg {
-		cam1-0-pins {
+		cam0-0-pins {
 			pinmux = <K3_PADCONF(75, 2)>;	/* cam0 clk */
 
 			bias-disable;			/* normal bias disable */
@@ -2907,7 +2907,7 @@
 	};
 
 	cam1_2_cfg: cam1-2-cfg {
-		cam0-0-pins {
+		cam1-0-pins {
 			pinmux = <K3_PADCONF(74, 2)>;	/* cam1 clk */
 
 			bias-disable;			/* normal bias disable */
