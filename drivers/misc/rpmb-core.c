@@ -67,9 +67,71 @@ static void rpmb_dev_release(struct device *dev)
 	kfree(rdev);
 }
 
+static ssize_t type_show(struct device *dev, struct device_attribute *attr,
+		 char *buf)
+{
+	struct rpmb_dev *rdev = to_rpmb_dev(dev);
+	const char *s;
+
+	switch (rdev->descr.type) {
+	case RPMB_TYPE_EMMC:
+		s = "emmc";
+		break;
+	case RPMB_TYPE_UFS:
+		s = "ufs";
+		break;
+	case RPMB_TYPE_NVME:
+		s = "nvme";
+		break;
+	default:
+		s = "unknown";
+		break;
+	}
+
+	return sysfs_emit(buf, "%s\n", s);
+}
+static DEVICE_ATTR_RO(type);
+
+/*
+ * Hex dump of descr.dev_id: the device identifier OP-TEE uses as the RPMB key
+ * derivation input. For eMMC that is the raw CID, for UFS the BLAKE2s-128 hash
+ * of the device id string. Userspace cannot retrieve this value through any
+ * other mechanism.
+ */
+static ssize_t device_id_show(struct device *dev, struct device_attribute *attr,
+		      char *buf)
+{
+	struct rpmb_dev *rdev = to_rpmb_dev(dev);
+	ssize_t ret = 0;
+	size_t i;
+
+	for (i = 0; i < rdev->descr.dev_id_len; i++)
+		ret += sysfs_emit_at(buf, ret, "%02x", rdev->descr.dev_id[i]);
+	ret += sysfs_emit_at(buf, ret, "\n");
+
+	return ret;
+}
+static DEVICE_ATTR_RO(device_id);
+
+static struct attribute *rpmb_dev_attrs[] = {
+	&dev_attr_type.attr,
+	&dev_attr_device_id.attr,
+	NULL
+};
+
+static const struct attribute_group rpmb_dev_group = {
+	.attrs = rpmb_dev_attrs,
+};
+
+static const struct attribute_group *rpmb_dev_groups[] = {
+	&rpmb_dev_group,
+	NULL,
+};
+
 static struct class rpmb_class = {
 	.name = "rpmb",
 	.dev_release = rpmb_dev_release,
+	.dev_groups = rpmb_dev_groups,
 };
 
 /**
