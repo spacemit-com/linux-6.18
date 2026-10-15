@@ -162,9 +162,9 @@ bool hmp_cpu_can_offline(unsigned int cpu)
  *
  * The AI cpus are determined in priority order:
  *  1. The "ai_cpus=" boot argument, if present and valid.
- *  2. The DTS 'cpu-ai' property as a fallback: cpu nodes with
- *     cpu-ai = "true" go to ai_cpu_mask.
- * All other possible CPUs are regular, including when no OF nodes exist.
+ *  2. The DTS 'cpu-ai' property, when an OF device tree is present.
+ *  3. Otherwise, CPUs 8-15 as AI.
+ * All other possible CPUs are regular.
  */
 void __init hmp_cpumask_init(void)
 {
@@ -202,6 +202,19 @@ void __init hmp_cpumask_init(void)
 			cpumask_set_cpu(cpu, &ai_cpu_mask);
 			cpumask_clear_cpu(cpu, &regular_cpu_mask);
 		}
+	}
+
+	/*
+	 * If neither 'ai_cpus=' nor DTB, fall back to default
+	 * cpu8-15 to ai cpus.
+	 */
+	if (!of_have_populated_dt()) {
+		cpumask_parse("ff00", &ai_cpu_mask);
+		cpumask_and(&ai_cpu_mask, &ai_cpu_mask, cpu_possible_mask);
+		cpumask_andnot(&regular_cpu_mask, cpu_possible_mask,
+			       &ai_cpu_mask);
+		pr_warn("hmp: no AI cpus described, using default ai=%*pbl\n",
+				cpumask_pr_args(&ai_cpu_mask));
 	}
 }
 
