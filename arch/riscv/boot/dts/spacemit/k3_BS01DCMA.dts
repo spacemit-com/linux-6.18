@@ -9,7 +9,7 @@
 
 / {
 	model = "SpacemiT K3 BS01DCMA";
-	compatible = "spacemit,k3-bs01dcma";
+	compatible = "spacemit,k3-bs01dcma", "spacemit,k3";
 	cpus: cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
