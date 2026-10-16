@@ -242,3 +242,11 @@
 &spacemit_reset_proxy {
        status = "okay";
 };
+
+&gpio {
+	/* Use the managed IRQ route and MSI parent for GPIO interrupts. */
+	/delete-property/ interrupts;
+	/delete-property/ interrupt-parent;
+	msi-parent = <&simsic>;
+	spacemit,m-mode-gpio-dispatcher;
+};
