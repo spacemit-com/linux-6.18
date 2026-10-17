@@ -52,4 +52,16 @@ config SPACEMIT_DDR_BW
 	help
 	  Say y or m here to build the DDR bandwidth monitor driver.
 
+config SPACEMIT_CIU_QOS
+	tristate "Spacemit K3 CIU AXI QoS configuration"
+	depends on SOC_SPACEMIT_K3 && OF && HAS_IOMEM && SYSFS
+	select REGMAP_MMIO
+	help
+	  Say y here to support qos configure for K3.
+
+	  Configure read/write AXI priorities for CPU, BCM, DMA, USB3, SD,
+	  USB OTG, UFS, audio, PCIe, eSPI, LCD1, LCD2, VPU and GPU through
+	  per-master sysfs attributes. LCD1, LCD2 and VPU also support
+	  selecting CIU fixed values or IP-generated QoS values.
+
 source "drivers/soc/spacemit/v2d/Kconfig"
