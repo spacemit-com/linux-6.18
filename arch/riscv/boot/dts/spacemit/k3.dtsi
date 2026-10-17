@@ -359,6 +359,12 @@
 			#reset-cells = <1>;
 		};
 
+		ciu_qos: qos@d4282d00 {
+			compatible = "spacemit,k3-ciu-qos";
+			reg = <0x0 0xd4282d00 0x0 0x28>;
+			#qos-cells = <4>;
+		};
+
 		syscon_apbc: system-controller@d4015000 {
 			compatible = "spacemit,k3-syscon-apbc";
 			reg = <0x0 0xd4015000 0x0 0x1000>;
