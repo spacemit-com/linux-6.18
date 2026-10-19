@@ -52,7 +52,7 @@ static int k3_ec_sci_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	espi_adev = acpi_dev_get_first_match_dev("SPMT0010", NULL, -1);
+	espi_adev = acpi_dev_get_first_match_dev("SPMT001B", NULL, -1);
 	if (!espi_adev)
 		return dev_err_probe(dev, -ENODEV, "eSPI ACPI device not found\n");
 
@@ -108,7 +108,7 @@ static int __init k3_ec_sci_init(void)
 	struct acpi_device *espi_adev;
 	int ret;
 
-	espi_adev = acpi_dev_get_first_match_dev("SPMT0010", NULL, -1);
+	espi_adev = acpi_dev_get_first_match_dev("SPMT001B", NULL, -1);
 	if (!espi_adev)
 		return 0;
 	acpi_dev_put(espi_adev);

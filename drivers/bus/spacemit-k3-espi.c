@@ -2395,7 +2395,7 @@ MODULE_DEVICE_TABLE(of, spacemit_espi_of_match);
 
 #ifdef CONFIG_ACPI
 static const struct acpi_device_id spacemit_espi_acpi_match[] = {
-	{ "SPMT0010" },
+	{ "SPMT001B" },
 	{}
 };
 MODULE_DEVICE_TABLE(acpi, spacemit_espi_acpi_match);

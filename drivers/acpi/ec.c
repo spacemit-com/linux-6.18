@@ -1522,7 +1522,7 @@ ec_parse_device(acpi_handle handle, u32 Level, void *context, void **retval)
 	/*
 	 * On the SpacemiT K3 (RISC-V) platform the EC command/data ports
 	 * (SystemIO 0x62/0x66) are not real CPU I/O ports; they are serviced
-	 * by the parent eSPI host controller (HID SPMT0010), which registers
+	 * by the parent eSPI host controller (HID SPMT001B), which registers
 	 * a logic_pio INDIRECT range for its host I/O window. Translate the
 	 * raw _CRS port numbers into the logical PIO addresses for that range
 	 * so the standard inb()/outb() path (mapped to logic_inb/logic_outb)
@@ -1535,7 +1535,7 @@ ec_parse_device(acpi_handle handle, u32 Level, void *context, void **retval)
 		if (ACPI_SUCCESS(acpi_get_parent(handle, &parent)) &&
 		    ACPI_SUCCESS(acpi_get_object_info(parent, &info))) {
 			if ((info->valid & ACPI_VALID_HID) &&
-			    !strcmp(info->hardware_id.string, "SPMT0010"))
+			    !strcmp(info->hardware_id.string, "SPMT001B"))
 				ec->io_xlat_required = true;
 			kfree(info);
 		}
