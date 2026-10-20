@@ -28,6 +28,12 @@
 	};
 
 	reserved-memory {
+		/* 16 MB AMP shared window; named sub-regions are what k3-rproc/remoteproc_virtio look up */
+		rtt0_amp_shared: rtt0_amp_shared@1c7000000 {
+			reg = <0x1 0xc7000000  0x0 0x1000000>;
+			no-map;
+		};
+
 		rtt0_amp_rsc_table: rtt0_amp_rsc_table@1c7000000 {
 			reg = <0x1 0xc7000000  0x0 0x1000>;
 			no-map;
