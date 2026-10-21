@@ -11,7 +11,10 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/limits.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-provider.h>
 #include <linux/slab.h>
 #include <linux/of.h>
@@ -29,6 +32,7 @@ struct spacemit_efuse_bank {
 	u8 *efuse_data;
 	u32 size;
 	bool acpi;
+	struct list_head cache_node;
 };
 
 struct spacemit_efuse_bank_layout {
@@ -43,6 +47,9 @@ struct spacemit_efuse_match_data {
 	const struct spacemit_efuse_bank_layout *bank_layouts;
 	unsigned int nbank_layouts;
 };
+
+static DEFINE_MUTEX(spacemit_efuse_cache_lock);
+static LIST_HEAD(spacemit_efuse_caches);
 
 static const struct nvmem_cell_info spacemit_efuse_bank0_cells[] = {
 	{
@@ -134,6 +141,37 @@ spacemit_efuse_find_bank_layout(const struct spacemit_efuse_match_data *data,
 	return NULL;
 }
 
+static int spacemit_efuse_get_resource_size(struct platform_device *pdev,
+					    struct resource **res, u32 *size)
+{
+	struct device *dev = &pdev->dev;
+	resource_size_t window_size;
+
+	*res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!*res)
+		return dev_err_probe(dev, -EINVAL, "missing eFuse window\n");
+
+	window_size = resource_size(*res);
+	if (!window_size || !IS_ALIGNED((*res)->start, sizeof(u32)) ||
+	    !IS_ALIGNED(window_size, sizeof(u32)))
+		return dev_err_probe(dev, -EINVAL,
+				     "unaligned eFuse window\n");
+
+	if (window_size > INT_MAX)
+		return dev_err_probe(dev, -EINVAL, "eFuse window too large\n");
+
+	*size = window_size;
+	return 0;
+}
+
+static void spacemit_efuse_remove_cache(void *data)
+{
+	struct spacemit_efuse_bank *efuse = data;
+
+	mutex_lock(&spacemit_efuse_cache_lock);
+	list_del_init(&efuse->cache_node);
+	mutex_unlock(&spacemit_efuse_cache_lock);
+}
 
 /*
  * call-back function, just read data from buffer
@@ -141,16 +179,26 @@ spacemit_efuse_find_bank_layout(const struct spacemit_efuse_match_data *data,
 static int spacemit_efuse_read(void *context, unsigned int offset,
 				      void *val, size_t bytes)
 {
-	int i;
-	u8 *buf = (u8 *)val;
-	struct spacemit_efuse_bank *efuse = context;
+	struct device *dev = context;
+	struct spacemit_efuse_bank *efuse;
+	int ret = -ENODEV;
 
-	/* check if data request is out of bound */
-	for(i=0; i<bytes; i++) {
-		buf[i] = efuse->efuse_data[offset + i];
+	mutex_lock(&spacemit_efuse_cache_lock);
+	list_for_each_entry(efuse, &spacemit_efuse_caches, cache_node) {
+		if (efuse->dev != dev)
+			continue;
+
+		if (offset > efuse->size || bytes > efuse->size - offset) {
+			ret = -EINVAL;
+		} else {
+			memcpy(val, efuse->efuse_data + offset, bytes);
+			ret = 0;
+		}
+		break;
 	}
+	mutex_unlock(&spacemit_efuse_cache_lock);
 
-	return 0;
+	return ret;
 }
 
 static int spacemit_efuse_probe(struct platform_device *pdev)
@@ -164,6 +212,7 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	const struct spacemit_efuse_match_data *data;
 	const struct spacemit_efuse_bank_layout *layout;
 	u32 bank;
+	u32 size;
 	bool acpi = is_acpi_node(dev_fwnode(dev));
 
 	data = device_get_match_data(dev);
@@ -177,7 +226,10 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	efuse->dev = dev;
 	efuse->acpi = acpi;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	ret = spacemit_efuse_get_resource_size(pdev, &res, &size);
+	if (ret)
+		return ret;
+
 	if (acpi) {
 		ret = device_property_read_u32(dev, "spacemit,efuse-bank",
 					       &bank);
@@ -190,9 +242,9 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL,
 					     "unsupported eFuse bank %u\n", bank);
 
-		if (!res || resource_size(res) != layout->window_size)
+		if (size != layout->window_size)
 			return dev_err_probe(dev, -EINVAL,
-					     "invalid eFuse window size\n");
+				     "invalid eFuse window size\n");
 	}
 	efuse->base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(efuse->base))
@@ -210,7 +262,7 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	}
 
 	/* try read efuse data to buffer */
-	efuse->size = roundup(resource_size(res), sizeof(u32));
+	efuse->size = size;
 	efuse->efuse_data = devm_kzalloc(dev, efuse->size, GFP_KERNEL);
 	if (!efuse->efuse_data)
 		return -ENOMEM;
@@ -230,14 +282,22 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	econfig->word_size = 1;
 	econfig->read_only = true;
 	econfig->reg_read = spacemit_efuse_read;
-	econfig->size = resource_size(res);
-	econfig->priv = efuse;
+	econfig->size = efuse->size;
+	econfig->priv = dev;
 	if (acpi) {
 		econfig->cells = layout->cells;
 		econfig->ncells = layout->ncells;
 	} else {
 		econfig->add_legacy_fixed_of_cells = true;
 	}
+
+	mutex_lock(&spacemit_efuse_cache_lock);
+	list_add_tail(&efuse->cache_node, &spacemit_efuse_caches);
+	mutex_unlock(&spacemit_efuse_cache_lock);
+
+	ret = devm_add_action_or_reset(dev, spacemit_efuse_remove_cache, efuse);
+	if (ret)
+		return ret;
 
 	nvmem = devm_nvmem_register(dev, econfig);
 	efuse->nvmem = nvmem;
