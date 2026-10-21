@@ -419,7 +419,7 @@ config DA9062_THERMAL
 
 config K3_THERMAL
 	tristate "Spacemit K3 Thermal Support"
-	depends on OF && SOC_SPACEMIT
+	depends on SOC_SPACEMIT && (OF || ACPI)
 	help
 	  Enable this option if you want to have support for thermal management
 	  controller present in Spacemit SoCs

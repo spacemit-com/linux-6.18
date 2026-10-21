@@ -47,8 +47,19 @@ struct k3_thermal_sensor {
 	struct clk *fclk, *bclk;
 	struct reset_control *resets;
 	struct device *dev;
+	bool acpi;
 	bool sensors_enabled;
+	bool suspended;
 	struct mutex lock;
+	unsigned int enabled_mask;
+#ifdef CONFIG_ACPI
+	/* Serializes ACPI sample cohorts; nests outside the sensor lock. */
+	struct mutex region_lock;
+	struct k3_thermal_acpi *acpi_data;
+	unsigned long sample_start;
+	u32 sample_generation;
+	unsigned int sample_mask;
+#endif
 	/* sensor range */
 	unsigned int sr[2];
 	struct k3_thermal_sensor_desc *sdesc;
