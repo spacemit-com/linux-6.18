@@ -10,37 +10,88 @@
 #include <linux/thermal.h>
 #include <linux/reset.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/slab.h>
 #include "thermal_hwmon.h"
-#include "thermal_core.h"
 #include "k3-thermal.h"
+
+static int k3_thermal_read_dt_trim(struct device *dev, const char *name,
+				   unsigned char *trim)
+{
+	struct nvmem_cell *cell;
+	void *buf;
+	size_t len;
+	int ret;
+
+	/* Calibration remains optional when the NVMEM framework is disabled. */
+	if (!IS_ENABLED(CONFIG_NVMEM))
+		return 0;
+
+	cell = nvmem_cell_get(dev, name);
+	if (IS_ERR(cell)) {
+		ret = PTR_ERR(cell);
+		if (ret == -ENOENT) {
+			dev_dbg(dev, "NVMEM cell %s is not defined\n", name);
+			return 0;
+		}
+
+		dev_err(dev, "failed to get NVMEM cell %s: %d\n", name, ret);
+		return ret;
+	}
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf)) {
+		ret = PTR_ERR(buf);
+		dev_err(dev, "failed to read NVMEM cell %s: %d\n", name, ret);
+		return ret;
+	}
+
+	if (len)
+		*trim = *(unsigned char *)buf;
+	else
+		dev_warn(dev, "NVMEM cell %s is empty\n", name);
+	kfree(buf);
+
+	return 0;
+}
 
 static int init_sensors(struct platform_device *pdev)
 {
 	int ret;
 	unsigned int val;
 	u8 vref_trim = 0;
-	struct nvmem_cell *cell;
-	void *buf;
-	size_t len;
+	unsigned int tsensor_map[MAX_SENSOR_NUMBER];
+	int i;
 	struct k3_thermal_sensor *s = platform_get_drvdata(pdev);
+	struct device *dev = &pdev->dev;
 
 	/* read the sensor range */
-	ret = of_property_read_u32_array(pdev->dev.of_node, "sensor_range", s->sr, 2);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "get sensor range error\n");
+	ret = of_property_read_u32_array(dev->of_node, "sensor_range", s->sr, 2);
+	if (ret) {
+		dev_err(dev, "get sensor range error: %d\n", ret);
 		return ret;
 	}
 
-	if (s->sr[1] >= MAX_SENSOR_NUMBER) {
-		dev_err(&pdev->dev, "un-fitable sensor range\n");
+	if (s->sr[0] > s->sr[1] || s->sr[1] >= MAX_SENSOR_NUMBER) {
+		dev_err(dev, "invalid sensor range %u-%u\n", s->sr[0], s->sr[1]);
 		return -EINVAL;
 	}
 
-	ret = of_property_read_u32_array(pdev->dev.of_node, "tsensor_map",
-			s->tsen_enable_map, s->sr[1] - s->sr[0] + 1);
+	ret = of_property_read_u32_array(dev->of_node, "tsensor_map", tsensor_map,
+					 s->sr[1] - s->sr[0] + 1);
 	if (ret) {
-		dev_err(&pdev->dev, "Failed to get definition of tsensor_map\n");
-		return -EINVAL;
+		dev_err(dev, "failed to get definition of tsensor_map: %d\n", ret);
+		return ret;
+	}
+
+	for (i = 0; i <= s->sr[1] - s->sr[0]; i++) {
+		if (tsensor_map[i] > 1) {
+			dev_err(dev, "invalid tsensor_map value %u for sensor %u\n",
+				tsensor_map[i], s->sr[0] + i);
+			return -EINVAL;
+		}
+
+		s->tsen_enable_map[s->sr[0] + i] = tsensor_map[i];
 	}
 
 	/* first: disable all the interrupts */
@@ -54,36 +105,24 @@ static int init_sensors(struct platform_device *pdev)
 
 	/* vref calibration: read from efuse */
 	/* Try to read soc_rtemp_trim from efuse bank7 first */
-	cell = nvmem_cell_get(&pdev->dev, "soc_rtemp_trim");
-	if (!IS_ERR(cell)) {
-		buf = nvmem_cell_read(cell, &len);
-		nvmem_cell_put(cell);
-		if (!IS_ERR(buf) && len > 0) {
-			vref_trim = *(u8 *)buf;
-			kfree(buf);
-			dev_info(&pdev->dev, "Read soc_rtemp_trim from bank7: 0x%02x\n", vref_trim);
-		}
-	}
+	ret = k3_thermal_read_dt_trim(dev, "soc_rtemp_trim", &vref_trim);
+	if (ret)
+		return ret;
+	if (vref_trim >= 8)
+		dev_info(dev, "read soc_rtemp_trim from bank7: 0x%02x\n", vref_trim);
 
-	/* If bank7 value < 8(it may has been writen with a invalid value),
-	   try to read soc_rtemp_trim1 from efuse bank0 */
 	if (vref_trim < 8) {
-		cell = nvmem_cell_get(&pdev->dev, "soc_rtemp_trim1");
-		if (!IS_ERR(cell)) {
-			buf = nvmem_cell_read(cell, &len);
-			nvmem_cell_put(cell);
-			if (!IS_ERR(buf) && len > 0) {
-				vref_trim = *(u8 *)buf;
-				kfree(buf);
-				dev_info(&pdev->dev, "Read soc_rtemp_trim1 from bank0: 0x%02x\n", vref_trim);
-			}
-		}
+		ret = k3_thermal_read_dt_trim(dev, "soc_rtemp_trim1", &vref_trim);
+		if (ret)
+			return ret;
+		if (vref_trim >= 8)
+			dev_info(dev, "read soc_rtemp_trim1 from bank0: 0x%02x\n",
+				 vref_trim);
 	}
 
-	/* If still < 8, use default value */
 	if (vref_trim < 8) {
 		vref_trim = CALIB_VREF_DEFAULT;
-		dev_info(&pdev->dev, "Using default vref: 0x%02x\n", vref_trim);
+		dev_info(dev, "using default vref: 0x%02x\n", vref_trim);
 	}
 
 	/* Apply vref calibration value */
@@ -99,15 +138,47 @@ static void enable_sensors(struct platform_device *pdev)
 {
 	struct k3_thermal_sensor *s = platform_get_drvdata(pdev);
 
+	mutex_lock(&s->lock);
 	writel(readl(s->base + REG_TSEN_LITE_CFG) | BIT_TSEN_EN,
 			s->base + REG_TSEN_LITE_CFG);
+	s->sensors_enabled = true;
+	mutex_unlock(&s->lock);
 }
 
-static int k3_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
+static void k3_thermal_disable_sensors(void *data)
 {
-	struct k3_thermal_sensor_desc *desc = (struct k3_thermal_sensor_desc *)tz->devdata;
+	struct k3_thermal_sensor *s = data;
 
+	mutex_lock(&s->lock);
+	s->sensors_enabled = false;
+	writel(readl(s->base + REG_TSEN_LITE_CFG) & ~BIT_TSEN_EN,
+	       s->base + REG_TSEN_LITE_CFG);
+	/* Complete the disable before a later devres action gates its clocks. */
+	readl(s->base + REG_TSEN_LITE_CFG);
+	mutex_unlock(&s->lock);
+}
+
+static void k3_thermal_disable_clk(void *data)
+{
+	clk_disable_unprepare(data);
+}
+
+static void k3_thermal_assert_reset(void *data)
+{
+	reset_control_assert(data);
+}
+
+static int k3_thermal_read_temp(struct k3_thermal_sensor_desc *desc, int *temp)
+{
 	mutex_lock(&desc->ks->lock);
+	if (!desc->ks->sensors_enabled) {
+		mutex_unlock(&desc->ks->lock);
+		return -EAGAIN;
+	}
+	if (!(readl(desc->base + REG_TSEN_LITE_CFG) & BIT_TSEN_EN)) {
+		mutex_unlock(&desc->ks->lock);
+		return -EIO;
+	}
 	/* select which sensor */
 	writel(desc->index, desc->base + REG_TSEN_LITE_CFG2);
 	msleep(1);
@@ -122,6 +193,11 @@ static int k3_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
 	*temp *= 1000;
 
 	return 0;
+}
+
+static int k3_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	return k3_thermal_read_temp(thermal_zone_device_priv(tz), temp);
 }
 
 /**
@@ -211,33 +287,61 @@ static int k3_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(s->resets))
 		return PTR_ERR(s->resets);
 
-	reset_control_deassert(s->resets);
+	if (s->resets) {
+		ret = reset_control_deassert(s->resets);
+		if (ret)
+			return ret;
+
+		ret = devm_add_action_or_reset(dev, k3_thermal_assert_reset,
+					       s->resets);
+		if (ret)
+			return ret;
+	}
 
 	s->fclk = devm_clk_get(dev, "func");
 	if (IS_ERR(s->fclk))
 		return PTR_ERR(s->fclk);
 
-	clk_prepare_enable(s->fclk);
+	ret = clk_prepare_enable(s->fclk);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, k3_thermal_disable_clk, s->fclk);
+	if (ret)
+		return ret;
 
 	s->bclk = devm_clk_get(dev, "bus");
 	if (IS_ERR(s->bclk))
 		return PTR_ERR(s->bclk);
 
-	clk_prepare_enable(s->bclk);
+	ret = clk_prepare_enable(s->bclk);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, k3_thermal_disable_clk, s->bclk);
+	if (ret)
+		return ret;
 
 	mutex_init(&s->lock);
 
 	s->sdesc = (struct k3_thermal_sensor_desc *)devm_kzalloc(dev,
 			sizeof(struct k3_thermal_sensor_desc) * MAX_SENSOR_NUMBER,
 			GFP_KERNEL);
+	if (!s->sdesc)
+		return -ENOMEM;
 
 	platform_set_drvdata(pdev, s);
 
 	/* initialize the sensors */
 	ret = init_sensors(pdev);
+	if (ret)
+		return ret;
 
 	/* enable the sensors & using auto mode */
 	enable_sensors(pdev);
+	ret = devm_add_action_or_reset(dev, k3_thermal_disable_sensors, s);
+	if (ret)
+		return ret;
 
 	pr_debug("test cfg d_out_sel[26] and d_en_autozero[25]\n");
 	value = readl(s->base);
@@ -276,22 +380,6 @@ static int k3_thermal_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static void k3_thermal_remove(struct platform_device *pdev)
-{
-	int i;
-	struct k3_thermal_sensor *s = platform_get_drvdata(pdev);
-
-	/* disable the clk */
-	clk_disable_unprepare(s->fclk);
-	clk_disable_unprepare(s->bclk);
-	reset_control_assert(s->resets);
-
-	for (i = s->sr[0]; i <= s->sr[1]; ++i)
-		devm_thermal_of_zone_unregister(&pdev->dev, s->sdesc[i].tzd);
-
-	return;
-}
-
 static const struct of_device_id of_k3_thermal_match[] = {
 	{
 		.compatible = "spacemit,k3-tsensor",
@@ -307,7 +395,6 @@ static struct platform_driver k3_thermal_driver = {
 		.of_match_table = of_k3_thermal_match,
 	},
 	.probe	= k3_thermal_probe,
-	.remove	= k3_thermal_remove,
 };
 
 module_platform_driver(k3_thermal_driver);
