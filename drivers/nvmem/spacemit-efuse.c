@@ -5,6 +5,7 @@
  * Copyright (c) 2026 Spacemit Co. Ltd.
  */
 
+#include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
 #include <linux/delay.h>
@@ -16,7 +17,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-
+#include <linux/property.h>
 
 struct spacemit_efuse_bank {
 	struct device *dev;
@@ -27,27 +28,78 @@ struct spacemit_efuse_bank {
 	struct nvmem_config *econfig;
 	u8 *efuse_data;
 	u32 size;
+	bool acpi;
 };
 
+struct spacemit_efuse_bank_layout {
+	u32 bank;
+	resource_size_t window_size;
+	const struct nvmem_cell_info *cells;
+	unsigned int ncells;
+};
+
+struct spacemit_efuse_match_data {
+	int (*read_hw)(struct spacemit_efuse_bank *efuse);
+	const struct spacemit_efuse_bank_layout *bank_layouts;
+	unsigned int nbank_layouts;
+};
+
+static const struct nvmem_cell_info spacemit_efuse_bank0_cells[] = {
+	{
+		.name = "soc_rtemp_trim1",
+		.offset = 0x1c,
+		.bytes = 1,
+		.bit_offset = 0,
+		.nbits = 8,
+	},
+};
+
+static const struct nvmem_cell_info spacemit_efuse_bank7_cells[] = {
+	{
+		.name = "soc_rtemp_trim",
+		.offset = 0xa,
+		.bytes = 2,
+		.bit_offset = 4,
+		.nbits = 8,
+	},
+};
+
+static const struct spacemit_efuse_bank_layout spacemit_k3_efuse_layouts[] = {
+	{
+		.bank = 0,
+		.window_size = 0x20,
+		.cells = spacemit_efuse_bank0_cells,
+		.ncells = ARRAY_SIZE(spacemit_efuse_bank0_cells),
+	}, {
+		.bank = 7,
+		.window_size = 0x20,
+		.cells = spacemit_efuse_bank7_cells,
+		.ncells = ARRAY_SIZE(spacemit_efuse_bank7_cells),
+	},
+};
 
 /*
  * read efuse data to buffer for spacemit SoCs.
  */
 static int spacemit_efuse_read_hw(struct spacemit_efuse_bank *efuse)
 {
-	int i, ret;
+	int i, ret = 0;
 	u32 *buffer;
 
-	ret = clk_prepare_enable(efuse->clk);
-	if (ret < 0) {
-		dev_err(efuse->dev, "failed to prepare/enable efuse clk\n");
-		return ret;
-	}
-	ret = reset_control_deassert(efuse->reset);
-	if (ret < 0) {
-		dev_err(efuse->dev, "failed to deassert efuse\n");
-		clk_disable_unprepare(efuse->clk);
-		return ret;
+	/* ACPI _INI keeps shared AES/WTM access enabled without Linux toggles. */
+	if (!efuse->acpi) {
+		ret = clk_prepare_enable(efuse->clk);
+		if (ret < 0) {
+			dev_err(efuse->dev,
+				"failed to prepare/enable efuse clk\n");
+			return ret;
+		}
+		ret = reset_control_deassert(efuse->reset);
+		if (ret < 0) {
+			dev_err(efuse->dev, "failed to deassert efuse\n");
+			clk_disable_unprepare(efuse->clk);
+			return ret;
+		}
 	}
 
 	/*
@@ -60,6 +112,26 @@ static int spacemit_efuse_read_hw(struct spacemit_efuse_bank *efuse)
 	}
 
 	return ret;
+}
+
+static const struct spacemit_efuse_match_data spacemit_k3_efuse_data = {
+	.read_hw = spacemit_efuse_read_hw,
+	.bank_layouts = spacemit_k3_efuse_layouts,
+	.nbank_layouts = ARRAY_SIZE(spacemit_k3_efuse_layouts),
+};
+
+static const struct spacemit_efuse_bank_layout *
+spacemit_efuse_find_bank_layout(const struct spacemit_efuse_match_data *data,
+				unsigned int bank)
+{
+	unsigned int i;
+
+	for (i = 0; i < data->nbank_layouts; i++) {
+		if (data->bank_layouts[i].bank == bank)
+			return &data->bank_layouts[i];
+	}
+
+	return NULL;
 }
 
 
@@ -89,30 +161,53 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	struct nvmem_config *econfig;
 	struct spacemit_efuse_bank *efuse;
 	struct device *dev = &pdev->dev;
-	int (*efuse_read)(struct spacemit_efuse_bank *efuse);
+	const struct spacemit_efuse_match_data *data;
+	const struct spacemit_efuse_bank_layout *layout;
+	u32 bank;
+	bool acpi = is_acpi_node(dev_fwnode(dev));
 
-	efuse_read = of_device_get_match_data(dev);
-	if (!efuse_read) {
+	data = device_get_match_data(dev);
+	if (!data)
 		return -EINVAL;
-	}
 
 	efuse = devm_kzalloc(dev, sizeof(struct spacemit_efuse_bank),
 			     GFP_KERNEL);
 	if (!efuse)
 		return -ENOMEM;
+	efuse->dev = dev;
+	efuse->acpi = acpi;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (acpi) {
+		ret = device_property_read_u32(dev, "spacemit,efuse-bank",
+					       &bank);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "missing eFuse bank\n");
+
+		layout = spacemit_efuse_find_bank_layout(data, bank);
+		if (!layout)
+			return dev_err_probe(dev, -EINVAL,
+					     "unsupported eFuse bank %u\n", bank);
+
+		if (!res || resource_size(res) != layout->window_size)
+			return dev_err_probe(dev, -EINVAL,
+					     "invalid eFuse window size\n");
+	}
 	efuse->base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(efuse->base))
 		return PTR_ERR(efuse->base);
 
-	efuse->clk = devm_clk_get(dev, NULL);
-	if (IS_ERR(efuse->clk))
-		return PTR_ERR(efuse->clk);
+	if (!acpi) {
+		efuse->clk = devm_clk_get(dev, NULL);
+		if (IS_ERR(efuse->clk))
+			return PTR_ERR(efuse->clk);
 
-	efuse->reset = devm_reset_control_get_optional_shared(dev, NULL);
-	if (IS_ERR(efuse->reset))
-		return PTR_ERR(efuse->reset);
+		efuse->reset =
+			devm_reset_control_get_optional_shared(dev, NULL);
+		if (IS_ERR(efuse->reset))
+			return PTR_ERR(efuse->reset);
+	}
 
 	/* try read efuse data to buffer */
 	efuse->size = roundup(resource_size(res), sizeof(u32));
@@ -120,10 +215,9 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	if (!efuse->efuse_data)
 		return -ENOMEM;
 
-	ret = efuse_read(efuse);
+	ret = data->read_hw(efuse);
 	if (ret < 0)
 		return -EBUSY;
-	efuse->dev = dev;
 
 	econfig = devm_kzalloc(dev, sizeof(*econfig), GFP_KERNEL);
         if (!econfig)
@@ -138,7 +232,12 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 	econfig->reg_read = spacemit_efuse_read;
 	econfig->size = resource_size(res);
 	econfig->priv = efuse;
-	econfig->add_legacy_fixed_of_cells = true;
+	if (acpi) {
+		econfig->cells = layout->cells;
+		econfig->ncells = layout->ncells;
+	} else {
+		econfig->add_legacy_fixed_of_cells = true;
+	}
 
 	nvmem = devm_nvmem_register(dev, econfig);
 	efuse->nvmem = nvmem;
@@ -151,10 +250,14 @@ static int spacemit_efuse_probe(struct platform_device *pdev)
 static const struct of_device_id spacemit_efuse_match[] = {
 	{
 		.compatible = "spacemit,efuse",
-		.data = (void *)&spacemit_efuse_read_hw,
+		.data = &spacemit_k3_efuse_data,
+	}, {
+		.compatible = "spacemit,k3-efuse",
+		.data = &spacemit_k3_efuse_data,
 	},
 	{ /* sentinel */},
 };
+MODULE_DEVICE_TABLE(of, spacemit_efuse_match);
 
 static struct platform_driver spacemit_efuse_driver = {
 	.probe = spacemit_efuse_probe,
@@ -167,4 +270,3 @@ module_platform_driver(spacemit_efuse_driver);
 
 MODULE_DESCRIPTION("Spacemit eFuse driver");
 MODULE_LICENSE("GPL v2");
-
