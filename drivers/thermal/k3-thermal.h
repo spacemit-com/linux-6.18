@@ -8,7 +8,6 @@
 
 #define BITS(_start, _end) ((BIT(_end) - BIT(_start)) + BIT(_end))
 
-#define MAX_SENSOR_NUMBER		8
 #define TEMPERATURE_OFFSET		278
 
 #define REG_TSEN_LITE_CFG		0x00
@@ -48,6 +47,7 @@ struct k3_thermal_sensor {
 	struct clk *fclk, *bclk;
 	struct reset_control *resets;
 	struct device *dev;
+	bool sensors_enabled;
 	struct mutex lock;
 	/* sensor range */
 	unsigned int sr[2];
