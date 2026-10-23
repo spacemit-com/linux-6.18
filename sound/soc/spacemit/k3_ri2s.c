@@ -87,17 +87,6 @@
 #define SPACEMIT_PCM_MIN_RATE	8000
 #define SPACEMIT_PCM_MAX_RATE	48000
 
-/* Private ACPI _DSM ABI: b7c0b1e4-2d85-4cf9-9b7f-3a61c8e2d504, revision 1. */
-static const guid_t spacemit_ri2s_dsm_guid =
-	GUID_INIT(0xb7c0b1e4, 0x2d85, 0x4cf9,
-		  0x9b, 0x7f, 0x3a, 0x61, 0xc8, 0xe2, 0xd5, 0x04);
-#define SPACEMIT_I2S_DSM_REV		1
-#define SPACEMIT_I2S_DSM_SET_RATE	1
-#define SPACEMIT_I2S_DSM_ENABLE		2
-#define SPACEMIT_I2S_DSM_DISABLE	3
-#define SPACEMIT_I2S_DSM_ASSERT_RESET	4
-#define SPACEMIT_I2S_DSM_DEASSERT_RESET	5
-
 #define SPACEMIT_RI2S_CLK_SYSCLK	0
 #define SPACEMIT_RI2S_CLK_FUNC		1
 #define SPACEMIT_RI2S_CLK_BUS		2
@@ -130,21 +119,17 @@ struct spacemit_i2s_dev {
 	int dai_fmt;
 	unsigned long sysclk_freq;
 	int started_count;
-	bool acpi_clks_enabled;
+	unsigned int fixed_sample_rate;
 };
-
-static int spacemit_ri2s_dsm(struct spacemit_i2s_dev *i2s, u64 function,
-			     const u64 *args, size_t nargs, int *raw_result);
 
 /*
  * The optional clk lookups return NULL when the firmware owns the clock
- * instead of providing a clk provider, so dispatch on whether the clk
- * exists rather than on which firmware interface is in use.
+ * instead of providing a clk provider.  Those clocks are fixed at boot and
+ * rate changes are no-ops.
  */
 static int spacemit_i2s_clk_set_rate(struct spacemit_i2s_dev *i2s,
 				     unsigned int clk_id, unsigned long rate)
 {
-	u64 args[] = { clk_id, rate };
 	struct clk *clk;
 
 	switch (clk_id) {
@@ -161,12 +146,10 @@ static int spacemit_i2s_clk_set_rate(struct spacemit_i2s_dev *i2s,
 		return -EINVAL;
 	}
 
-	if (clk)
-		return clk_set_rate(clk, rate);
-	if (!ACPI_HANDLE(i2s->dev))
-		return -ENODEV;
-	return spacemit_ri2s_dsm(i2s, SPACEMIT_I2S_DSM_SET_RATE, args,
-				ARRAY_SIZE(args), NULL);
+	if (!clk)
+		return 0;	/* firmware-owned fixed clock */
+
+	return clk_set_rate(clk, rate);
 }
 
 static const struct snd_pcm_hardware spacemit_pcm_hardware = {
@@ -400,44 +383,6 @@ static int spacemit_i2s_hw_free(struct snd_pcm_substream *substream,
 	substream->dma_buffer.area = i2s->alloc_dma_area;
 	substream->dma_buffer.bytes = i2s->alloc_dma_size;
 	return 0;
-}
-
-static int spacemit_ri2s_dsm(struct spacemit_i2s_dev *i2s, u64 function,
-			     const u64 *args, size_t nargs, int *raw_result)
-{
-	union acpi_object *obj;
-	union acpi_object package;
-	union acpi_object elements[2];
-	size_t n;
-	int ret;
-
-	if (raw_result)
-		*raw_result = -1;
-	if (nargs > ARRAY_SIZE(elements))
-		return -EINVAL;
-	if (!nargs)
-		return -EINVAL;
-	for (n = 0; n < nargs; n++) {
-		elements[n].type = ACPI_TYPE_INTEGER;
-		elements[n].integer.value = args[n];
-	}
-	package.type = ACPI_TYPE_PACKAGE;
-	package.package.count = nargs;
-	package.package.elements = elements;
-
-	obj = acpi_evaluate_dsm(ACPI_HANDLE(i2s->dev), &spacemit_ri2s_dsm_guid,
-				SPACEMIT_I2S_DSM_REV, function, &package);
-	if (!obj)
-		return -EIO;
-	if (obj->type != ACPI_TYPE_INTEGER || obj->integer.value > INT_MAX) {
-		ACPI_FREE(obj);
-		return -EINVAL;
-	}
-	ret = (int)obj->integer.value;
-	if (raw_result)
-		*raw_result = ret;
-	ACPI_FREE(obj);
-	return ret ? -ret : 0;
 }
 
 static int spacemit_i2s_set_sysclk(struct snd_soc_dai *cpu_dai, int clk_id,
@@ -674,6 +619,23 @@ static int spacemit_i2s_init_dai(struct spacemit_i2s_dev *i2s,
 		i2s->capture_dma_data.addr = addr + RXD;
 	}
 
+	/* Fixed firmware clock: advertise the single supported rate. */
+	if (i2s->fixed_sample_rate) {
+		unsigned int rate_mask =
+			snd_pcm_rate_to_rate_bit(i2s->fixed_sample_rate);
+
+		if (i2s->has_playback) {
+			dai->playback.rates = rate_mask;
+			dai->playback.rate_min = i2s->fixed_sample_rate;
+			dai->playback.rate_max = i2s->fixed_sample_rate;
+		}
+		if (i2s->has_capture) {
+			dai->capture.rates = rate_mask;
+			dai->capture.rate_min = i2s->fixed_sample_rate;
+			dai->capture.rate_max = i2s->fixed_sample_rate;
+		}
+	}
+
 	if (dp)
 		*dp = dai;
 
@@ -725,25 +687,8 @@ static int spacemit_i2s_probe(struct platform_device *pdev)
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->reset_sys),
 				     "failed to get reset_sys control");
 
-	if (ACPI_HANDLE(&pdev->dev)) {
-		int clk_id;
-		u64 args[1];
-
-		for (clk_id = SPACEMIT_RI2S_CLK_SYSCLK; clk_id <= SPACEMIT_RI2S_CLK_BUS; clk_id++) {
-			args[0] = clk_id;
-			ret = spacemit_ri2s_dsm(i2s, SPACEMIT_I2S_DSM_ENABLE, args, 1, NULL);
-			if (ret)
-				return dev_err_probe(i2s->dev, ret,
-						 "failed to enable RI2S clock %d via DSM\n",
-						 clk_id);
-		}
-		args[0] = 0;
-		ret = spacemit_ri2s_dsm(i2s, SPACEMIT_I2S_DSM_DEASSERT_RESET, args, 1, NULL);
-		if (ret)
-			return dev_err_probe(i2s->dev, ret,
-					 "failed to deassert RI2S reset via DSM\n");
-		i2s->acpi_clks_enabled = true;
-	}
+	device_property_read_u32(i2s->dev, "spacemit,fixed-sample-rate",
+				 &i2s->fixed_sample_rate);
 
 	dev_set_drvdata(i2s->dev, i2s);
 
