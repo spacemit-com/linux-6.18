@@ -359,6 +359,12 @@
 			#reset-cells = <1>;
 		};
 
+		ciu_qos: qos@d4282d00 {
+			compatible = "spacemit,k3-ciu-qos";
+			reg = <0x0 0xd4282d00 0x0 0x28>;
+			#qos-cells = <4>;
+		};
+
 		syscon_apbc: system-controller@d4015000 {
 			compatible = "spacemit,k3-syscon-apbc";
 			reg = <0x0 0xd4015000 0x0 0x1000>;
@@ -2595,9 +2601,18 @@
 			reg = <0x0 0xcac8c000 0x0 0x1000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
-			ranges = <0x0 0x0 0x84000000 0x1000>;
-			pr-mem-base0 = <0x84000000>;
-			pr-mem-base1 = <0xcac8c000>;
+			ranges = <0x0 0x0 0x84000000 0x2000000>,
+				 <0x2000000 0x0 0x86000000 0x2000000>;
+			/*
+			 * eSPI Peripheral Channel windows:
+			 * MEM0 / SHM: EC shared-memory aperture.
+			 * MEM1 / IO : host I/O-port compatible aperture,
+			 *             accessed by Linux via MMIO.
+			 */
+			pr-mem-base-shm = <0x84000000>;
+			pr-mem-size-shm = <0x2000000>;
+			pr-mem-base-io = <0x86000000>;
+			pr-mem-size-io = <0x2000000>;
 			clocks = <&syscon_apmu CLK_APMU_ESPI_SCLK_SRC>,
 				 <&syscon_apmu CLK_APMU_ESPI_SCLK>,
 				 <&syscon_apmu CLK_APMU_ESPI_MCLK>;

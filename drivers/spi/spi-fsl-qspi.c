@@ -20,6 +20,7 @@
  *
  */
 
+#include <linux/acpi.h>
 #include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
@@ -36,6 +37,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 
@@ -290,6 +292,7 @@ struct fsl_qspi {
 	struct device *dev;
 	int selected;
 	u32 memmap_phy;
+	bool is_acpi;
 };
 
 static bool needs_swap_endian(struct fsl_qspi *q)
@@ -500,6 +503,9 @@ static int fsl_qspi_clk_prep_enable(struct fsl_qspi *q)
 {
 	int ret;
 
+	if (q->is_acpi)
+		return 0;
+
 	ret = clk_prepare_enable(q->clk_en);
 	if (ret)
 		return ret;
@@ -518,6 +524,9 @@ static int fsl_qspi_clk_prep_enable(struct fsl_qspi *q)
 
 static void fsl_qspi_clk_disable_unprep(struct fsl_qspi *q)
 {
+	if (q->is_acpi)
+		return;
+
 	if (needs_wakeup_wait_mode(q))
 		cpu_latency_qos_remove_request(&q->pm_qos_req);
 
@@ -562,17 +571,19 @@ static void fsl_qspi_select_mem(struct fsl_qspi *q, struct spi_device *spi,
 	if (needs_4x_clock(q))
 		rate *= 4;
 
-	if (needs_clk_disable(q))
-		fsl_qspi_clk_disable_unprep(q);
+	if (!q->is_acpi) {
+		if (needs_clk_disable(q))
+			fsl_qspi_clk_disable_unprep(q);
 
-	ret = clk_set_rate(q->clk, rate);
-	if (ret)
-		return;
-
-	if (needs_clk_disable(q)) {
-		ret = fsl_qspi_clk_prep_enable(q);
+		ret = clk_set_rate(q->clk, rate);
 		if (ret)
 			return;
+
+		if (needs_clk_disable(q)) {
+			ret = fsl_qspi_clk_prep_enable(q);
+			if (ret)
+				return;
+		}
 	}
 
 	q->selected = spi_get_chipselect(spi, 0);
@@ -756,17 +767,19 @@ static int fsl_qspi_default_setup(struct fsl_qspi *q)
 	u32 sfa_size;
 	int ret;
 
-	/* disable and unprepare clock to avoid glitch pass to controller */
-	fsl_qspi_clk_disable_unprep(q);
+	if (!q->is_acpi) {
+		/* disable and unprepare clock to avoid glitch pass to controller */
+		fsl_qspi_clk_disable_unprep(q);
 
-	/* the default frequency, we will change it later if necessary. */
-	ret = clk_set_rate(q->clk, 66000000);
-	if (ret)
-		return ret;
+		/* the default frequency, we will change it later if necessary. */
+		ret = clk_set_rate(q->clk, 66000000);
+		if (ret)
+			return ret;
 
-	ret = fsl_qspi_clk_prep_enable(q);
-	if (ret)
-		return ret;
+		ret = fsl_qspi_clk_prep_enable(q);
+		if (ret)
+			return ret;
+	}
 
 	/* Reset the module */
 	qspi_writel(q, QUADSPI_MCR_SWRSTSD_MASK | QUADSPI_MCR_SWRSTHD_MASK,
@@ -850,7 +863,8 @@ static const char *fsl_qspi_get_name(struct spi_mem *mem)
 	 * mtd/spi-nor/fsl-quadspi.c, we set a custom name derived from the
 	 * platform_device of the controller.
 	 */
-	if (of_get_available_child_count(q->dev->of_node) == 1)
+	if (q->dev->of_node &&
+	    of_get_available_child_count(q->dev->of_node) == 1)
 		return dev_name(q->dev);
 
 	name = devm_kasprintf(dev, GFP_KERNEL,
@@ -889,9 +903,10 @@ static void fsl_qspi_cleanup(void *data)
 {
 	struct fsl_qspi *q = data;
 
-	reset_control_assert(q->resets);
-
-	fsl_qspi_clk_disable_unprep(q);
+	if (!q->is_acpi) {
+		reset_control_assert(q->resets);
+		fsl_qspi_clk_disable_unprep(q);
+	}
 
 	mutex_destroy(&q->lock);
 }
@@ -914,19 +929,27 @@ static int fsl_qspi_probe(struct platform_device *pdev)
 
 	q = spi_controller_get_devdata(ctlr);
 	q->dev = dev;
-	q->devtype_data = of_device_get_match_data(dev);
+	q->is_acpi = has_acpi_companion(dev);
+	q->devtype_data = device_get_match_data(dev);
 	if (!q->devtype_data)
 		return -ENODEV;
 
 	platform_set_drvdata(pdev, q);
 
 	/* find the resources */
-	q->iobase = devm_platform_ioremap_resource_byname(pdev, "QuadSPI");
+	if (q->is_acpi)
+		q->iobase = devm_platform_ioremap_resource(pdev, 0);
+	else
+		q->iobase = devm_platform_ioremap_resource_byname(pdev,
+								  "QuadSPI");
 	if (IS_ERR(q->iobase))
 		return PTR_ERR(q->iobase);
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-					"QuadSPI-memory");
+	if (q->is_acpi)
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	else
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						   "QuadSPI-memory");
 	if (!res)
 		return -EINVAL;
 	q->memmap_phy = res->start;
@@ -939,18 +962,20 @@ static int fsl_qspi_probe(struct platform_device *pdev)
 	if (!q->ahb_addr)
 		return -ENOMEM;
 
-	q->resets = devm_reset_control_array_get_optional_exclusive(dev);
-	if (IS_ERR(q->resets))
-		return PTR_ERR(q->resets);
+	if (!q->is_acpi) {
+		q->resets = devm_reset_control_array_get_optional_exclusive(dev);
+		if (IS_ERR(q->resets))
+			return PTR_ERR(q->resets);
 
-	/* find the clocks */
-	q->clk_en = devm_clk_get(dev, "qspi_en");
-	if (IS_ERR(q->clk_en))
-		return PTR_ERR(q->clk_en);
+		/* find the clocks */
+		q->clk_en = devm_clk_get(dev, "qspi_en");
+		if (IS_ERR(q->clk_en))
+			return PTR_ERR(q->clk_en);
 
-	q->clk = devm_clk_get(dev, "qspi");
-	if (IS_ERR(q->clk))
-		return PTR_ERR(q->clk);
+		q->clk = devm_clk_get(dev, "qspi");
+		if (IS_ERR(q->clk))
+			return PTR_ERR(q->clk);
+	}
 
 	mutex_init(&q->lock);
 
@@ -964,9 +989,11 @@ static int fsl_qspi_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = reset_control_deassert(q->resets);
-	if (ret)
-		return ret;
+	if (!q->is_acpi) {
+		ret = reset_control_deassert(q->resets);
+		if (ret)
+			return ret;
+	}
 
 	/* find the irq */
 	ret = platform_get_irq(pdev, 0);
@@ -983,7 +1010,7 @@ static int fsl_qspi_probe(struct platform_device *pdev)
 	ctlr->bus_num = -1;
 	ctlr->num_chipselect = 4;
 	ctlr->mem_ops = &fsl_qspi_mem_ops;
-	ctlr->mem_caps = &fsl_qspi_mem_caps;
+	ctlr->mem_caps = q->is_acpi ? NULL : &fsl_qspi_mem_caps;
 
 	fsl_qspi_default_setup(q);
 
@@ -1043,6 +1070,12 @@ static const struct of_device_id fsl_qspi_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, fsl_qspi_dt_ids);
 
+static const struct acpi_device_id fsl_qspi_acpi_ids[] = {
+	{ "SPMT0015", (kernel_ulong_t)&spacemit_k1_data },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, fsl_qspi_acpi_ids);
+
 static const struct dev_pm_ops fsl_qspi_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(fsl_qspi_suspend, fsl_qspi_resume)
 };
@@ -1051,6 +1084,7 @@ static struct platform_driver fsl_qspi_driver = {
 	.driver = {
 		.name	= "fsl-quadspi",
 		.of_match_table = fsl_qspi_dt_ids,
+		.acpi_match_table = ACPI_PTR(fsl_qspi_acpi_ids),
 		.pm =   &fsl_qspi_pm_ops,
 	},
 	.probe          = fsl_qspi_probe,

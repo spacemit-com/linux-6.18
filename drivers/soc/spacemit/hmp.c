@@ -20,6 +20,34 @@ static atomic_t system_suspending = ATOMIC_INIT(0);
 static struct cpumask	regular_cpu_mask __read_mostly;
 static struct cpumask	ai_cpu_mask __read_mostly;
 
+/*
+ * AI cpumask parsed from the "ai_cpus=" boot argument.
+ */
+static struct cpumask	ai_cpu_mask_param __initdata;
+static bool		ai_cpus_param_valid __initdata;
+
+static int __init hmp_parse_ai_cpus(char *str)
+{
+	int ret;
+
+	ai_cpus_param_valid = false;
+	cpumask_clear(&ai_cpu_mask_param);
+	if (!str)
+		return -EINVAL;
+
+	ret = cpumask_parse(str, &ai_cpu_mask_param);
+	if (!ret && cpumask_empty(&ai_cpu_mask_param))
+		ret = -EINVAL;
+	if (ret) {
+		pr_warn("hmp: invalid ai_cpus=%s (%d)\n", str, ret);
+		return ret;
+	}
+
+	ai_cpus_param_valid = true;
+	return 0;
+}
+early_param("ai_cpus", hmp_parse_ai_cpus);
+
 int hmp_get_cpumask(struct cpumask *mask, hmp_type_e type)
 {
 	int	ret = 0;
@@ -132,18 +160,33 @@ bool hmp_cpu_can_offline(unsigned int cpu)
 /**
  * hmp_cpumask_init - Try to init hybrid multi-processor cpumask
  *
- * This function try to get the cpumask information from dts, if the
- * 'cpu-ai' property is set as 'true', it will be set to the ai_cpu_mask,
- * otherwise, it will be set to the regular_cpu_mask.
+ * The AI cpus are determined in priority order:
+ *  1. The "ai_cpus=" boot argument, if present and valid.
+ *  2. The DTS 'cpu-ai' property, when an OF device tree is present.
+ *  3. Otherwise, CPUs 8-15 as AI.
+ * All other possible CPUs are regular.
  */
-void hmp_cpumask_init(void)
+void __init hmp_cpumask_init(void)
 {
 	struct device_node *node;
 	const char *cpu_ai;
 	int cpu;
 
 	cpumask_clear(&ai_cpu_mask);
-	cpumask_clear(&regular_cpu_mask);
+	cpumask_copy(&regular_cpu_mask, cpu_possible_mask);
+
+	if (ai_cpus_param_valid) {
+		cpumask_and(&ai_cpu_mask, &ai_cpu_mask_param, cpu_possible_mask);
+		if (!cpumask_empty(&ai_cpu_mask)) {
+			cpumask_andnot(&regular_cpu_mask, cpu_possible_mask,
+				       &ai_cpu_mask);
+			pr_info("hmp: ai_cpus from bootarg, ai=%*pbl regular=%*pbl\n",
+				cpumask_pr_args(&ai_cpu_mask),
+				cpumask_pr_args(&regular_cpu_mask));
+			return;
+		}
+		pr_warn("hmp: ai_cpus selects no possible CPUs, using OF/default classification\n");
+	}
 
 	for_each_of_cpu_node(node) {
 		cpu = of_cpu_node_to_id(node);
@@ -152,13 +195,26 @@ void hmp_cpumask_init(void)
 			continue;
 		}
 
-		if (of_property_read_string(node, "cpu-ai", &cpu_ai)) {
-			cpumask_set_cpu(cpu, &regular_cpu_mask);
+		if (of_property_read_string(node, "cpu-ai", &cpu_ai))
 			continue;
-		}
 
-		if (!strcmp(cpu_ai, "true"))
+		if (!strcmp(cpu_ai, "true")) {
 			cpumask_set_cpu(cpu, &ai_cpu_mask);
+			cpumask_clear_cpu(cpu, &regular_cpu_mask);
+		}
+	}
+
+	/*
+	 * If neither 'ai_cpus=' nor DTB, fall back to default
+	 * cpu8-15 to ai cpus.
+	 */
+	if (!of_have_populated_dt()) {
+		cpumask_parse("ff00", &ai_cpu_mask);
+		cpumask_and(&ai_cpu_mask, &ai_cpu_mask, cpu_possible_mask);
+		cpumask_andnot(&regular_cpu_mask, cpu_possible_mask,
+			       &ai_cpu_mask);
+		pr_warn("hmp: no AI cpus described, using default ai=%*pbl\n",
+				cpumask_pr_args(&ai_cpu_mask));
 	}
 }
 
@@ -258,6 +314,11 @@ int hmp_set_ai_thread(pid_t pid)
 	int ret = 0;
 	cpumask_t online_ai_cpus;
 	struct task_struct *t = NULL;
+
+	if (cpumask_empty(&ai_cpu_mask)) {
+		pr_warn_ratelimited("hmp: cannot set AI thread: no AI CPUs configured\n");
+		return -ENODEV;
+	}
 
 	/* enable one ai cpu core if none ai core enabled */
 	cpumask_and(&online_ai_cpus, &ai_cpu_mask, cpu_online_mask);

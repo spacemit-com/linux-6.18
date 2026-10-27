@@ -360,6 +360,51 @@ static const struct acpi_device_id acpi_nonpnp_device_ids[] = {
 	{""},
 };
 
+static bool acpi_nonpnp_match(const char *idstr)
+{
+	const struct acpi_device_id *devid;
+
+	for (devid = acpi_nonpnp_device_ids; devid->id[0]; devid++)
+		if (matching_id(idstr, (char *)devid->id))
+			return true;
+
+	return false;
+}
+
+bool acpi_pnp_match_device(acpi_handle handle)
+{
+	struct acpi_pnp_device_id_list *cid_list;
+	struct acpi_device_info *info;
+	bool excluded = false;
+	bool match = false;
+	int i;
+
+	if (ACPI_FAILURE(acpi_get_object_info(handle, &info)))
+		return false;
+
+	if (info->valid & ACPI_VALID_HID) {
+		excluded = acpi_nonpnp_match(info->hardware_id.string);
+		if (!excluded)
+			match = acpi_pnp_match(info->hardware_id.string, NULL);
+	}
+
+	if (info->valid & ACPI_VALID_CID) {
+		cid_list = &info->compatible_id_list;
+		for (i = 0; i < cid_list->count; i++) {
+			if (acpi_nonpnp_match(cid_list->ids[i].string)) {
+				excluded = true;
+				break;
+			}
+
+			if (!match && acpi_pnp_match(cid_list->ids[i].string, NULL))
+				match = true;
+		}
+	}
+
+	kfree(info);
+	return match && !excluded;
+}
+
 static int acpi_pnp_attach(struct acpi_device *adev,
 			   const struct acpi_device_id *id)
 {

@@ -251,7 +251,7 @@
 	};
 
 	cam0_2_cfg: cam0-2-cfg {
-		cam1-0-pins {
+		cam0-0-pins {
 			power-source = <1800>;
 		};
 	};

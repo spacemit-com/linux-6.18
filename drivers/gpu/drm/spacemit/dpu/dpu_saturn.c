@@ -17,6 +17,7 @@
 #include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
+#include <linux/property.h>
 #include <linux/types.h>
 #include <linux/math64.h>
 #include <drm/drm_atomic.h>
@@ -552,111 +553,119 @@ node_put:
 	of_node_put(a_crtc->panel_node);
 }
 
-static int dpu_parse_dt(struct spacemit_crtc *a_crtc, struct device_node *np)
+static struct clk *dpu_get_clk(struct device *dev, const char *name,
+			       bool required)
+{
+	struct clk *clk;
+
+	if (dev->of_node) {
+		clk = of_clk_get_by_name(dev->of_node, name);
+		if (IS_ERR(clk) && !required)
+			return NULL;
+
+		return clk;
+	}
+
+	if (required)
+		return devm_clk_get(dev, name);
+
+	return devm_clk_get_optional(dev, name);
+}
+
+static int dpu_parse_fw(struct spacemit_crtc *a_crtc, struct device *dev)
 {
 	struct dpu_clk_context *clk_ctx = &a_crtc->clk_ctx;
 	struct resource *r;
-	struct platform_device *pdev = to_platform_device(a_crtc->dev);
+	struct platform_device *pdev = to_platform_device(dev);
+	bool clocks_required = dev->of_node;
 
 #ifdef CONFIG_SOC_SPACEMIT_K3_FPGA
 	return 0;
 #endif
-	clk_ctx->pxclk = of_clk_get_by_name(np, "pxclk");
-	if (IS_ERR(clk_ctx->pxclk)) {
-		pr_err("%s, read pxclk failed from dts!\n", __func__);
-		return PTR_ERR(clk_ctx->pxclk);
-	}
+	clk_ctx->pxclk = dpu_get_clk(dev, "pxclk", clocks_required);
+	if (IS_ERR(clk_ctx->pxclk))
+		return dev_err_probe(dev, PTR_ERR(clk_ctx->pxclk),
+				     "failed to get pxclk\n");
 
-	clk_ctx->mclk = of_clk_get_by_name(np, "mclk");
-	if (IS_ERR(clk_ctx->mclk)) {
-		pr_err("%s, read mclk failed from dts!\n", __func__);
-		return PTR_ERR(clk_ctx->mclk);
-	}
+	clk_ctx->mclk = dpu_get_clk(dev, "mclk", clocks_required);
+	if (IS_ERR(clk_ctx->mclk))
+		return dev_err_probe(dev, PTR_ERR(clk_ctx->mclk),
+				     "failed to get mclk\n");
 
-	clk_ctx->hclk = of_clk_get_by_name(np, "hclk");
-	if (IS_ERR(clk_ctx->hclk)) {
-		clk_ctx->hclk = NULL;
-		pr_err("%s, read hclk failed from dts!\n", __func__);
-		// return PTR_ERR(clk_ctx->hclk);
-	}
+	clk_ctx->hclk = dpu_get_clk(dev, "hclk", false);
+	if (IS_ERR(clk_ctx->hclk))
+		return dev_err_probe(dev, PTR_ERR(clk_ctx->hclk),
+				     "failed to get optional hclk\n");
 
 	if (!a_crtc->is_edp) {
-		clk_ctx->escclk = of_clk_get_by_name(np, "escclk");
-		if (IS_ERR(clk_ctx->escclk)) {
-			pr_err("%s, read escclk failed from dts!\n", __func__);
-			return PTR_ERR(clk_ctx->escclk);
-		}
-		clk_ctx->bitclk = of_clk_get_by_name(np, "bitclk");
-		if (IS_ERR(clk_ctx->bitclk)) {
-			clk_ctx->bitclk = NULL;
-			DRM_INFO("%s, read bitclk failed from dts!\n", __func__);
-		}
-		if (of_property_read_u32(np, "spacemit-dpu-bitclk", &a_crtc->bitclk))
+		clk_ctx->escclk = dpu_get_clk(dev, "escclk", clocks_required);
+		if (IS_ERR(clk_ctx->escclk))
+			return dev_err_probe(dev, PTR_ERR(clk_ctx->escclk),
+					     "failed to get escclk\n");
+		clk_ctx->bitclk = dpu_get_clk(dev, "bitclk", false);
+		if (IS_ERR(clk_ctx->bitclk))
+			return dev_err_probe(dev, PTR_ERR(clk_ctx->bitclk),
+					     "failed to get optional bitclk\n");
+		if (device_property_read_u32(dev, "spacemit-dpu-bitclk", &a_crtc->bitclk))
 			a_crtc->bitclk = DPU_BITCLK_DEFAULT;
-		if (of_property_read_u32(np, "spacemit-dsi-escclk", &a_crtc->escclk))
+		if (device_property_read_u32(dev, "spacemit-dsi-escclk", &a_crtc->escclk))
 			a_crtc->escclk = DPU_ESCCLK_DEFAULT;
 	} else {
-		clk_ctx->escclk = of_clk_get_by_name(np, "escclk");
-		if (IS_ERR(clk_ctx->escclk)) {
-			pr_err("%s, read escclk failed from dts!\n", __func__);
-			clk_ctx->escclk = NULL;
-			// return PTR_ERR(clk_ctx->escclk);
-		}
+		clk_ctx->escclk = dpu_get_clk(dev, "escclk", false);
+		if (IS_ERR(clk_ctx->escclk))
+			return dev_err_probe(dev, PTR_ERR(clk_ctx->escclk),
+					     "failed to get optional escclk\n");
 		clk_ctx->bitclk = NULL;
 	}
 
-	clk_ctx->aclk = of_clk_get_by_name(np, "aclk");
-	if (IS_ERR(clk_ctx->aclk)) {
-		clk_ctx->aclk = NULL;
-		DRM_INFO("%s, read aclk failed from dts!\n", __func__);
-	}
+	clk_ctx->aclk = dpu_get_clk(dev, "aclk", false);
+	if (IS_ERR(clk_ctx->aclk))
+		return dev_err_probe(dev, PTR_ERR(clk_ctx->aclk),
+				     "failed to get optional aclk\n");
 
-	clk_ctx->dscclk = of_clk_get_by_name(np, "dscclk");
-	if (IS_ERR(clk_ctx->dscclk)) {
-		clk_ctx->dscclk = NULL;
-		DRM_INFO("%s, read dscclk failed from dts!\n", __func__);
-	}
+	clk_ctx->dscclk = dpu_get_clk(dev, "dscclk", false);
+	if (IS_ERR(clk_ctx->dscclk))
+		return dev_err_probe(dev, PTR_ERR(clk_ctx->dscclk),
+				     "failed to get optional dscclk\n");
 
-	if (of_property_read_u32(np, "spacemit-dpu-min-mclk", &a_crtc->min_mclk))
+	if (device_property_read_u32(dev, "spacemit-dpu-min-mclk", &a_crtc->min_mclk))
 		a_crtc->min_mclk = DPU_MCLK_DEFAULT;
 
-	if (of_property_read_u32(np, "spacemit-dpu-max-mclk", &a_crtc->max_mclk) ||
-			(a_crtc->max_mclk > DPU_MCLK_MAX))
+	if (device_property_read_u32(dev, "spacemit-dpu-max-mclk",
+				     &a_crtc->max_mclk) ||
+	    a_crtc->max_mclk > DPU_MCLK_MAX)
 		a_crtc->max_mclk = DPU_MCLK_MAX;
 
-	// if (of_property_read_bool(np, "spacemit-dpu-auto-fc"))
-	// 	a_crtc->enable_auto_fc = 1;
-
-	if (of_property_read_bool(np, "spacemit-dpu-dsipll"))
+	if (device_property_read_bool(dev, "spacemit-dpu-dsipll"))
 		a_crtc->dsipll_valid = true;
 
-	//crtc is_offline_mode dts
+	/* Select the online or offline CRTC path. */
 	if (a_crtc->dsipll_valid || a_crtc->is_edp)
 		a_crtc->is_offline_mode = 0;
 	else
 		a_crtc->is_offline_mode = 1;
 
-	if (of_property_read_u32(np, "spacemit-dpu-aclk", &a_crtc->aclk))
+	if (device_property_read_u32(dev, "spacemit-dpu-aclk", &a_crtc->aclk))
 		a_crtc->aclk = DPU_AXICLK_DEFAULT;
 
-	if (of_property_read_u64(np, "spacemit-dpu-bw-margin", &a_crtc->bw_margin))
+	if (device_property_read_u64(dev, "spacemit-dpu-bw-margin", &a_crtc->bw_margin))
 		a_crtc->bw_margin = 0;
 	a_crtc->max_bw = DPU_MAX_QOS_REQ - a_crtc->bw_margin;
 
 #ifdef CONFIG_PM
-	if (of_property_read_u32(np, "lpm-commit-qos", &a_crtc->lpm_commit_qos)) {
+	if (device_property_read_u32(dev, "lpm-commit-qos", &a_crtc->lpm_commit_qos)) {
 		DRM_INFO("can not get lcd lpm commit qos value\n");
 		a_crtc->lpm_commit_qos = 0;
 	}
 
 	if (!a_crtc->is_offline_mode) {
-		if (of_property_read_u32(np, "lpm-bl-qos", &a_crtc->lpm_bl_qos)) {
+		if (device_property_read_u32(dev, "lpm-bl-qos", &a_crtc->lpm_bl_qos)) {
 			DRM_INFO("can not get lcd bl lpm qos value\n");
 			a_crtc->lpm_bl_qos = 0;
 		}
 	}
 
-	if (of_property_read_u32(np, "lpm-period", &a_crtc->lpm_period)) {
+	if (device_property_read_u32(dev, "lpm-period", &a_crtc->lpm_period)) {
 		DRM_INFO("can not get lcd lpm period value\n");
 		a_crtc->lpm_period = SPACEMIT_DPU_LPM_PERIOD_MIN_MS;
 	}
@@ -667,18 +676,24 @@ static int dpu_parse_dt(struct spacemit_crtc *a_crtc, struct device_node *np)
 	}
 #endif
 
-	if (!a_crtc->is_offline_mode && !a_crtc->is_edp)
+	if (dev->of_node && !a_crtc->is_offline_mode && !a_crtc->is_edp)
 		/* must be the last in parse process */
 		dpu_parse_panel_dt(a_crtc);
 
 	if (a_crtc->dsipll_valid) {
 		r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		if (!r)
+			return dev_err_probe(dev, -EINVAL,
+					     "missing DSI PLL resource\n");
 		a_crtc->dsipll_base = devm_ioremap_resource(&pdev->dev, r);
 		if (IS_ERR(a_crtc->dsipll_base))
 			return PTR_ERR(a_crtc->dsipll_base);
 
 		if (a_crtc->split_en) {
 			r = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+			if (!r)
+				return dev_err_probe(dev, -EINVAL,
+						     "missing DSI1 PLL resource\n");
 			a_crtc->dsi1pll_base = devm_ioremap_resource(&pdev->dev, r);
 			if (IS_ERR(a_crtc->dsi1pll_base))
 				return PTR_ERR(a_crtc->dsi1pll_base);
@@ -872,8 +887,15 @@ static int dpu_update_clocks(struct spacemit_crtc *a_crtc, uint64_t mclk)
 #ifdef CONFIG_SOC_SPACEMIT_K3_FPGA
 	return 0;
 #endif
-	//offline does not change clk
-	if (a_crtc->is_offline_mode || a_crtc->is_edp || !clk_ctx->mclk)
+	/* The offline CRTC does not change the memory clock. */
+	if (a_crtc->is_offline_mode)
+		return 0;
+
+	if (!a_crtc->dev->of_node && !clk_ctx->mclk) {
+		a_crtc->cur_mclk = mclk;
+		return 0;
+	}
+	if (a_crtc->is_edp || !clk_ctx->mclk)
 		return 0;
 
 	trace_u64_data("update mclk", mclk);
@@ -904,13 +926,14 @@ static int dpu_update_bw(struct spacemit_crtc *a_crtc, uint64_t bw)
 	trace_u64_data("update bw", bw);
 	if (a_crtc->cur_bw == bw)
 		return 0;
-#ifdef CONFIG_PM
-#if IS_ENABLED(CONFIG_SPACEMIT_DDR_FC)
+#if defined(CONFIG_PM) && IS_ENABLED(CONFIG_SPACEMIT_DDR_FC)
 	tmp = bw;
 	do_div(tmp, MHZ2KHZ);
 	update_spacemit_ddr_bw_read_req(a_crtc->ddr_qos_cons, tmp);
 	a_crtc->cur_bw = bw;
-#endif
+#else
+	if (!a_crtc->dev->of_node)
+		a_crtc->cur_bw = bw;
 #endif
 
 	return 0;
@@ -1200,6 +1223,19 @@ static int dpu_enable_clocks(struct spacemit_crtc *a_crtc)
 #ifdef CONFIG_SOC_SPACEMIT_K3_FPGA
 	return 0;
 #endif
+	/*
+	 * ACPI currently provides no CCF handles for the DPU1 clocks. Keep
+	 * software accounting valid while firmware leaves the clocks enabled.
+	 */
+	if (!a_crtc->dev->of_node && a_crtc->is_edp && !clk_ctx->mclk) {
+		a_crtc->cur_mclk = max_t(uint64_t, a_crtc->cur_mclk,
+					 DPU_MCLK_DEFAULT);
+		a_crtc->new_mclk = a_crtc->cur_mclk;
+		a_crtc->cur_bw = max_t(uint64_t, a_crtc->cur_bw,
+				       (uint64_t)DPU_MIN_QOS_REQ);
+		a_crtc->new_bw = a_crtc->cur_bw;
+	}
+
 	if (a_crtc->is_offline_mode)
 		dpu_online_enabled = __clk_is_enabled(clk_ctx->pxclk);
 
@@ -1965,7 +2001,7 @@ static void dpu_begin(struct spacemit_crtc *a_crtc)
 }
 
 static struct dpu_core_ops dpu_saturn_ops = {
-	.parse_dt = dpu_parse_dt,
+	.parse_fw = dpu_parse_fw,
 	.version = dpu_get_version,
 	.init = dpu_init,
 	.uninit = dpu_uninit,

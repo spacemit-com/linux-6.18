@@ -631,6 +631,9 @@
 &espi0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&espi0_2_cfg>;
+	interrupt-parent = <&saplic>;
+	interrupts = <153 IRQ_TYPE_LEVEL_HIGH>, <152 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "main", "vw";
 	status = "okay";
 	ec: ec@0 {
 		status = "okay";

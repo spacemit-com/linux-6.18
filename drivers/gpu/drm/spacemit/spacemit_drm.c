@@ -12,11 +12,13 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
 #include <linux/aperture.h>
+#include <linux/acpi.h>
 #include <linux/component.h>
 #include <linux/mutex.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/kernel.h>
+#include <linux/property.h>
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_gem_dma_helper.h>
@@ -471,12 +473,71 @@ next_crtc:
 	return component_master_add_with_match(dev, m_ops, match);
 }
 
+struct spacemit_acpi_component_match {
+	const struct acpi_device_id *ids;
+	u32 dpu_id;
+};
+
+static const struct acpi_device_id acpi_dpu_component_ids[] = {
+	{ "SPMT0005", 0 },
+	{},
+};
+
+static const struct acpi_device_id acpi_dp_component_ids[] = {
+	{ "SPMT0012", 0 },
+	{},
+};
+
+static const struct spacemit_acpi_component_match acpi_dpu1_match = {
+	acpi_dpu_component_ids, 1,
+};
+
+static const struct spacemit_acpi_component_match acpi_dp1_match = {
+	acpi_dp_component_ids, 1,
+};
+
+static int compare_acpi_component(struct device *dev, void *data)
+{
+	const struct spacemit_acpi_component_match *expected = data;
+	u32 dpu_id;
+
+	if (!acpi_match_device(expected->ids, dev))
+		return 0;
+
+	return !device_property_read_u32(dev, "dpu-id", &dpu_id) &&
+	       dpu_id == expected->dpu_id;
+}
+
+static int spacemit_drm_acpi_component_probe(struct device *dev,
+					     const struct component_master_ops *m_ops)
+{
+	struct component_match *match = NULL;
+	u32 dpu_id;
+
+	if (device_property_read_u32(dev, "dpu-id", &dpu_id))
+		return dev_err_probe(dev, -EINVAL,
+				     "missing ACPI dpu-id property\n");
+	if (dpu_id != 1)
+		return dev_err_probe(dev, -EINVAL,
+				     "unsupported ACPI dpu-id %u\n", dpu_id);
+	if (!device_property_read_bool(dev, "has-dp-connector"))
+		return dev_err_probe(dev, -EINVAL,
+				     "missing ACPI DP1 connector property\n");
+
+	component_match_add(dev, &match, compare_acpi_component,
+			    (void *)&acpi_dpu1_match);
+	component_match_add(dev, &match, compare_acpi_component,
+			    (void *)&acpi_dp1_match);
+
+	return component_master_add_with_match(dev, m_ops, match);
+}
+
 static int spacemit_drm_probe(struct platform_device *pdev)
 {
 	int ret;
 	struct spacemit_drm_private *priv;
-	struct device_node *np = pdev->dev.of_node;
 	struct resource *r;
+	u32 hw_type;
 
 	DRM_INFO("%s()\n", __func__);
 
@@ -491,12 +552,24 @@ static int spacemit_drm_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(&pdev->dev, priv);
 
-	if (of_property_read_u32(np, "hw_ver", &priv->hw_ver))
+	if (device_property_read_u32(&pdev->dev, "hw_ver", &priv->hw_ver))
 		return -EINVAL;
 
 	priv->contig_mem = false;
 
-	priv->hwdev = (struct spacemit_hw_device *)of_device_get_match_data(&pdev->dev);
+	if (pdev->dev.of_node) {
+		priv->hwdev = (struct spacemit_hw_device *)
+			      of_device_get_match_data(&pdev->dev);
+	} else {
+		if (device_property_read_u32(&pdev->dev, "hw-type", &hw_type))
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "missing ACPI hw-type property\n");
+		if (hw_type != SATURN_EDP)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "unsupported ACPI hw-type %u\n",
+					     hw_type);
+		priv->hwdev = &spacemit_dp_devices[SATURN_EDP];
+	}
 
 	priv->cmdlist_groups = kzalloc(sizeof(struct cmdlist *) *
 			(priv->hwdev->rdma_nums + priv->hwdev->crtc_nums), GFP_KERNEL);
@@ -509,6 +582,9 @@ static int spacemit_drm_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!r)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "missing DPU register resource\n");
 	priv->hwdev->phy_addr = r->start;
 	priv->hwdev->base = devm_ioremap_resource(&pdev->dev, r);
 	if (IS_ERR(priv->hwdev->base))
@@ -527,7 +603,12 @@ static int spacemit_drm_probe(struct platform_device *pdev)
 	spin_lock_init(&priv->ur_dump_lock);
 #endif
 
-	return spacemit_drm_of_component_probe(&pdev->dev, compare_of,  &drm_component_ops);
+	if (pdev->dev.of_node)
+		return spacemit_drm_of_component_probe(&pdev->dev, compare_of,
+						       &drm_component_ops);
+
+	return spacemit_drm_acpi_component_probe(&pdev->dev,
+						 &drm_component_ops);
 }
 
 static void spacemit_drm_remove(struct platform_device *pdev)
@@ -563,6 +644,12 @@ static const struct of_device_id drm_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, drm_match_table);
 
+static const struct acpi_device_id drm_acpi_match[] = {
+	{ "SPMT0013", 0 },
+	{},
+};
+MODULE_DEVICE_TABLE(acpi, drm_acpi_match);
+
 static int __maybe_unused spacemit_drm_suspend(struct device *dev)
 {
 	struct drm_device *drm;
@@ -596,6 +683,7 @@ static struct platform_driver spacemit_drm_driver = {
 	.driver = {
 		.name = "spacemit-drm-drv",
 		.of_match_table = drm_match_table,
+		.acpi_match_table = ACPI_PTR(drm_acpi_match),
 		.pm = &spacemit_drm_pm_ops,
 	},
 };

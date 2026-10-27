@@ -5,7 +5,7 @@
 
 / {
 	model = "SpacemiT K3 Deb1";
-	compatible = "spacemit,k3-deb1";
+	compatible = "spacemit,k3-deb1", "spacemit,k3";
 };
 
 &pinctrl {

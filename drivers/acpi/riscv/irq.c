@@ -9,6 +9,7 @@
 #include <linux/irq.h>
 
 #include "init.h"
+#include "../internal.h"
 
 #define RISCV_ACPI_INTC_FLAG_PENDING BIT(0)
 
@@ -397,6 +398,16 @@ static u32 riscv_acpi_add_irq_dep(acpi_handle handle)
 
 u32 arch_acpi_add_auto_dep(acpi_handle handle)
 {
+	/*
+	 * PNPACPI enumerates devices during fs_initcall, before platform IRQ
+	 * controllers are probed.  Deferring a PNP device on its GSI supplier
+	 * makes that one-shot enumeration miss the device.  PNP drivers request
+	 * their IRQs later, after the interrupt controllers have been probed, so
+	 * these implicit dependencies are neither useful nor safe for PNP nodes.
+	 */
+	if (acpi_pnp_match_device(handle))
+		return 0;
+
 	if (acpi_has_method(handle, "_PRT"))
 		return riscv_acpi_add_prt_dep(handle);
 

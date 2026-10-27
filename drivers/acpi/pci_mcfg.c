@@ -50,6 +50,8 @@ static struct mcfg_fixup mcfg_quirks[] = {
 	SPACEMIT_ECAM("K3      ", 1,  0),
 	SPACEMIT_ECAM("K3      ", 1,  1),
 	SPACEMIT_ECAM("K3      ", 1,  2),
+	SPACEMIT_ECAM("K3      ", 1,  3),
+	SPACEMIT_ECAM("K3      ", 1,  4),
 #endif /* RISC-V */
 
 #ifdef CONFIG_ARM64

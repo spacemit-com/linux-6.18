@@ -1463,16 +1463,62 @@ static void i8042_pnp_id_to_string(struct pnp_id *id, char *dst, int dst_size)
 	}
 }
 
+static int i8042_pnp_get_irq(struct pnp_dev *dev, unsigned int index)
+{
+	struct resource *res = pnp_get_resource(dev, IORESOURCE_IRQ, index);
+#ifdef CONFIG_RISCV
+	int irq;
+#endif
+
+	if (!res) {
+#ifdef CONFIG_RISCV
+		return -ENXIO;
+#else
+		return 0;
+#endif
+	}
+
+#ifdef CONFIG_RISCV
+	/*
+	 * PNPACPI may parse _CRS before the RISC-V interrupt controller has
+	 * created its IRQ domain. In that case it preserves the GSI in a
+	 * disabled resource; resolve it now that PNP drivers are probing.
+	 */
+	if (!pnp_resource_enabled(res)) {
+		int triggering = res->flags & (IORESOURCE_IRQ_HIGHEDGE |
+						    IORESOURCE_IRQ_LOWEDGE) ?
+				 ACPI_EDGE_SENSITIVE : ACPI_LEVEL_SENSITIVE;
+		int polarity = res->flags & (IORESOURCE_IRQ_LOWEDGE |
+						  IORESOURCE_IRQ_LOWLEVEL) ?
+			       ACPI_ACTIVE_LOW : ACPI_ACTIVE_HIGH;
+
+		irq = acpi_register_gsi(&dev->dev, res->start,
+					triggering, polarity);
+		if (irq <= 0)
+			return irq < 0 ? irq : -EINVAL;
+
+		return irq;
+	}
+#endif
+
+	return res->start;
+}
+
 static int i8042_pnp_kbd_probe(struct pnp_dev *dev, const struct pnp_device_id *did)
 {
+	int irq;
+
 	if (pnp_port_valid(dev, 0) && pnp_port_len(dev, 0) == 1)
 		i8042_pnp_data_reg = pnp_port_start(dev,0);
 
 	if (pnp_port_valid(dev, 1) && pnp_port_len(dev, 1) == 1)
 		i8042_pnp_command_reg = pnp_port_start(dev, 1);
 
-	if (pnp_irq_valid(dev,0))
-		i8042_pnp_kbd_irq = pnp_irq(dev, 0);
+	irq = i8042_pnp_get_irq(dev, 0);
+	if (irq < 0)
+		return dev_err_probe(&dev->dev, irq,
+				     "failed to map keyboard IRQ\n");
+	i8042_pnp_kbd_irq = irq;
 
 	strscpy(i8042_pnp_kbd_name, did->id, sizeof(i8042_pnp_kbd_name));
 	if (strlen(pnp_dev_name(dev))) {
@@ -1492,14 +1538,19 @@ static int i8042_pnp_kbd_probe(struct pnp_dev *dev, const struct pnp_device_id *
 
 static int i8042_pnp_aux_probe(struct pnp_dev *dev, const struct pnp_device_id *did)
 {
+	int irq;
+
 	if (pnp_port_valid(dev, 0) && pnp_port_len(dev, 0) == 1)
 		i8042_pnp_data_reg = pnp_port_start(dev,0);
 
 	if (pnp_port_valid(dev, 1) && pnp_port_len(dev, 1) == 1)
 		i8042_pnp_command_reg = pnp_port_start(dev, 1);
 
-	if (pnp_irq_valid(dev, 0))
-		i8042_pnp_aux_irq = pnp_irq(dev, 0);
+	irq = i8042_pnp_get_irq(dev, 0);
+	if (irq < 0)
+		return dev_err_probe(&dev->dev, irq,
+				     "failed to map auxiliary IRQ\n");
+	i8042_pnp_aux_irq = irq;
 
 	strscpy(i8042_pnp_aux_name, did->id, sizeof(i8042_pnp_aux_name));
 	if (strlen(pnp_dev_name(dev))) {
@@ -1605,6 +1656,8 @@ static int __init i8042_pnp_init(void)
 		i8042_pnp_exit();
 #if defined(__ia64__)
 		return -ENODEV;
+#elif defined(CONFIG_RISCV)
+		return -ENODEV;
 #else
 		pr_info("PNP: No PS/2 controller found.\n");
 #if defined(__loongarch__)
@@ -1634,7 +1687,7 @@ static int __init i8042_pnp_init(void)
 		kbd_irq_str, (i8042_pnp_kbd_devices && i8042_pnp_aux_devices) ? "," : "",
 		aux_irq_str);
 
-#if defined(__ia64__)
+#if defined(__ia64__) || defined(CONFIG_RISCV)
 	if (!i8042_pnp_kbd_devices)
 		i8042_nokbd = true;
 	if (!i8042_pnp_aux_devices)

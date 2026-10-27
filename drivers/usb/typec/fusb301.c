@@ -20,6 +20,7 @@
 #include <linux/irq.h>
 #include <linux/delay.h>
 #include <linux/pm_wakeup.h>
+#include <linux/acpi.h>
 
 #include <linux/workqueue.h>
 #include <linux/usb/typec.h>
@@ -1002,6 +1003,7 @@ static int fusb301_typec_port_probe(struct fusb301_chip *chip)
 	cap->revision = USB_TYPEC_REV_1_1;
 	cap->ops = &fusb301_ops;
 	cap->driver_data = chip;
+	cap->orientation_aware = 1;
 
 	chip->port = typec_register_port(dev, cap);
 	if (IS_ERR(chip->port)) {
@@ -1178,16 +1180,25 @@ static const struct dev_pm_ops fusb301_dev_pm_ops = {
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(fusb301_pm_suspend, fusb301_pm_resume)
 };
 
-static const struct of_device_id fusb301_match_table[] = {
+static const struct of_device_id fusb301_of_match[] = {
 	{ .compatible = "onsemi,fusb301", },
-	{ },
+	{ /* sentinel */ }
 };
-MODULE_DEVICE_TABLE(of, fusb301_match_table);
+MODULE_DEVICE_TABLE(of, fusb301_of_match);
+
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id fusb301_acpi_match[] = {
+	{ "SPMT0010" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, fusb301_acpi_match);
+#endif
 
 static struct i2c_driver fusb301_i2c_driver = {
 	.driver = {
 		.name = "fusb301",
-		.of_match_table = fusb301_match_table,
+		.of_match_table = fusb301_of_match,
+		.acpi_match_table = ACPI_PTR(fusb301_acpi_match),
 		.pm = &fusb301_dev_pm_ops,
 	},
 	.probe = fusb301_probe,

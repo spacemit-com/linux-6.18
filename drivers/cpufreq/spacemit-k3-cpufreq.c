@@ -39,50 +39,61 @@ static int spacemit_processor_notifier(struct notifier_block *nb,
 	struct opp_table *opp_table;
 	struct clk *pll_clst0, *pll_clst1, *pll_src, *clt_pll_src;
 	int i;
+	int rc = NOTIFY_BAD;
 
 	cpu = cpumask_first(policy->related_cpus);
 	cpu_dev = get_cpu_device(cpu);
 	opp_table = _find_opp_table(cpu_dev);
+	if (IS_ERR(opp_table))
+		return NOTIFY_BAD;
 
 	/* get the pll clk handler */
 	pll_clst0 = of_clk_get_by_name(opp_table->np, "pll_clst0");
+	if (IS_ERR(pll_clst0))
+		goto out_opp;
+
 	pll_clst1 = of_clk_get_by_name(opp_table->np, "pll_clst1");
+	if (IS_ERR(pll_clst1))
+		goto out_clst0;
+
 	pll_src = of_clk_get_by_name(opp_table->np, "pll_src");
+	if (IS_ERR(pll_src))
+		goto out_clst1;
+
 	clt_pll_src = of_clk_get_by_name(opp_table->np, "clt_pll_src");
+	if (IS_ERR(clt_pll_src))
+		goto out_src;
 
 	if (event == CPUFREQ_PRECHANGE) {
-
 		if (freqs->new * 1000 > TURBO0_FREQUENCY) {
 			if (freqs->old * 1000 > TURBO0_FREQUENCY) {
 				for (i = 0; i < opp_table->clk_count; ++i)
 					clk_set_rate(opp_table->clks[i], STABLE_FREQUENCY);
 			}
-
-			if (freqs->new * 1000 > TURBO0_FREQUENCY) {
-				/* set pll_clst0/1 to target frequency */
-				if (!IS_ERR(pll_clst0))
-					clk_set_rate(pll_clst0, freqs->new * 1000);
-
-				if (!IS_ERR(pll_clst1))
-					clk_set_rate(pll_clst1, freqs->new * 1000);
-			}
+			/* set pll_clst0/1 to target frequency */
+			clk_set_rate(pll_clst0, freqs->new * 1000);
+			clk_set_rate(pll_clst1, freqs->new * 1000);
 		}
 	}
 
-	i = clk_set_parent(clt_pll_src, pll_src);
+	clk_set_parent(clt_pll_src, pll_src);
 
 	if (event == CPUFREQ_POSTCHANGE) {
 		/* TODO */
 	}
 
-	if (!IS_ERR(pll_clst0))
-		clk_put(pll_clst0);
-	if (!IS_ERR(pll_clst1))
-		clk_put(pll_clst1);
-
+	rc = 0;
+	clk_put(clt_pll_src);
+out_src:
+	clk_put(pll_src);
+out_clst1:
+	clk_put(pll_clst1);
+out_clst0:
+	clk_put(pll_clst0);
+out_opp:
 	dev_pm_opp_put_opp_table(opp_table);
 
-	return 0;
+	return rc;
 }
 
 static struct notifier_block spacemit_processor_notifier_block = {
@@ -100,6 +111,8 @@ static int spacemit_policy_notifier(struct notifier_block *nb,
 	cpu = cpumask_first(policy->related_cpus);
 	cpu_dev = get_cpu_device(cpu);
 	opp_table = _find_opp_table(cpu_dev);
+	if (IS_ERR(opp_table))
+		return NOTIFY_DONE;
 
 	if (policy->clk)
 		clk_put(policy->clk);
@@ -107,6 +120,8 @@ static int spacemit_policy_notifier(struct notifier_block *nb,
 	/* cover the policy->clk & opp_table->clk which has been set before */
 	policy->clk = opp_table->clks[0];
 	opp_table->clk = opp_table->clks[0];
+
+	dev_pm_opp_put_opp_table(opp_table);
 
 	return 0;
 }
@@ -366,6 +381,9 @@ static struct notifier_block spacemit_platform_nb = {
 static int __init spacemit_processor_driver_init(void)
 {
        int ret;
+
+	if (!of_machine_is_compatible("spacemit,k3"))
+		return -ENODEV;
 
 	ret = cpufreq_register_notifier(&spacemit_processor_notifier_block, CPUFREQ_TRANSITION_NOTIFIER);
 	if (ret) {

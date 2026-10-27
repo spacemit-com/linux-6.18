@@ -347,6 +347,23 @@ const struct pvr_power_sequence_ops pvr_power_sequence_ops_pwrseq = {
 	.power_off = pvr_power_off_sequence_pwrseq,
 };
 
+static int pvr_power_noop(struct pvr_device *pvr_dev)
+{
+	return 0;
+}
+
+/*
+ * ACPI devices are attached to the generic ACPI PM domain by the platform bus.
+ * Runtime PM transitions therefore execute _PS0/_PS3 before/after the driver
+ * callbacks, so the driver-specific power sequence must not evaluate them a
+ * second time.
+ */
+const struct pvr_power_sequence_ops pvr_power_sequence_ops_acpi = {
+	.init = pvr_power_noop,
+	.power_on = pvr_power_noop,
+	.power_off = pvr_power_noop,
+};
+
 int
 pvr_power_device_suspend(struct device *dev)
 {
@@ -602,6 +619,9 @@ int pvr_power_domains_init(struct pvr_device *pvr_dev)
 	char dev_name[2] = "a";
 	int err;
 	int i;
+
+	if (!dev->of_node)
+		return 0;
 
 	domain_count = of_count_phandle_with_args(dev->of_node, "power-domains",
 						  "#power-domain-cells");

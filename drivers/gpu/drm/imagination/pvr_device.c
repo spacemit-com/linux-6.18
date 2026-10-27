@@ -26,6 +26,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
@@ -96,30 +97,53 @@ pvr_device_reg_init(struct pvr_device *pvr_dev)
 static int pvr_device_clk_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct device *dev = drm_dev->dev;
 	struct clk *core_clk;
 	struct clk *sys_clk;
 	struct clk *mem_clk;
+	u32 core_clock_rate = 0;
+	int err;
 
-	core_clk = devm_clk_get(drm_dev->dev, "core");
+	core_clk = devm_clk_get_optional(dev, "core");
 	if (IS_ERR(core_clk))
-		return dev_err_probe(drm_dev->dev, PTR_ERR(core_clk),
+		return dev_err_probe(dev, PTR_ERR(core_clk),
 				     "failed to get core clock\n");
 
-	sys_clk = devm_clk_get_optional(drm_dev->dev, "sys");
+	if (!core_clk) {
+		if (dev->of_node)
+			return dev_err_probe(dev, -ENOENT, "failed to get core clock\n");
+
+		err = device_property_read_u32(dev, "clock-frequency", &core_clock_rate);
+		if (err)
+			return dev_err_probe(dev, err, "failed to get core clock rate\n");
+		if (!core_clock_rate)
+			return dev_err_probe(dev, -EINVAL, "invalid core clock rate\n");
+	}
+
+	sys_clk = devm_clk_get_optional(dev, "sys");
 	if (IS_ERR(sys_clk))
-		return dev_err_probe(drm_dev->dev, PTR_ERR(sys_clk),
+		return dev_err_probe(dev, PTR_ERR(sys_clk),
 				     "failed to get sys clock\n");
 
-	mem_clk = devm_clk_get_optional(drm_dev->dev, "mem");
+	mem_clk = devm_clk_get_optional(dev, "mem");
 	if (IS_ERR(mem_clk))
-		return dev_err_probe(drm_dev->dev, PTR_ERR(mem_clk),
+		return dev_err_probe(dev, PTR_ERR(mem_clk),
 				     "failed to get mem clock\n");
 
 	pvr_dev->core_clk = core_clk;
 	pvr_dev->sys_clk = sys_clk;
 	pvr_dev->mem_clk = mem_clk;
+	pvr_dev->core_clock_rate = core_clock_rate;
 
 	return 0;
+}
+
+u32 pvr_device_core_clock_rate(struct pvr_device *pvr_dev)
+{
+	if (pvr_dev->core_clk)
+		return clk_get_rate(pvr_dev->core_clk);
+
+	return pvr_dev->core_clock_rate;
 }
 
 /**
@@ -604,8 +628,10 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	struct device *dev = drm_dev->dev;
 	int err;
 
-	/* Get the platform-specific data based on the compatible string. */
-	pvr_dev->device_data = of_device_get_match_data(dev);
+	/* Get the platform-specific data based on the firmware match entry. */
+	pvr_dev->device_data = device_get_match_data(dev);
+	if (!pvr_dev->device_data)
+		return dev_err_probe(dev, -ENODEV, "failed to get device match data\n");
 
 	/*
 	 * Setup device parameters. We do this first in case other steps

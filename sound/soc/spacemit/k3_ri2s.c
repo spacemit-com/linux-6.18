@@ -3,6 +3,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/acpi.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/pcm.h>
@@ -82,6 +84,12 @@
 #define SPACEMIT_PCM_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
 				SNDRV_PCM_RATE_48000)
 #define SPACEMIT_PCM_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE)
+#define SPACEMIT_PCM_MIN_RATE	8000
+#define SPACEMIT_PCM_MAX_RATE	48000
+
+#define SPACEMIT_RI2S_CLK_SYSCLK	0
+#define SPACEMIT_RI2S_CLK_FUNC		1
+#define SPACEMIT_RI2S_CLK_BUS		2
 
 struct spacemit_i2s_dev {
 	struct device *dev;
@@ -111,22 +119,53 @@ struct spacemit_i2s_dev {
 	int dai_fmt;
 	unsigned long sysclk_freq;
 	int started_count;
+	unsigned int fixed_sample_rate;
 };
+
+/*
+ * The optional clk lookups return NULL when the firmware owns the clock
+ * instead of providing a clk provider.  Those clocks are fixed at boot and
+ * rate changes are no-ops.
+ */
+static int spacemit_i2s_clk_set_rate(struct spacemit_i2s_dev *i2s,
+				     unsigned int clk_id, unsigned long rate)
+{
+	struct clk *clk;
+
+	switch (clk_id) {
+	case SPACEMIT_RI2S_CLK_SYSCLK:
+		clk = i2s->sysclk;
+		break;
+	case SPACEMIT_RI2S_CLK_FUNC:
+		clk = i2s->clk;
+		break;
+	case SPACEMIT_RI2S_CLK_BUS:
+		clk = i2s->bus;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (!clk)
+		return 0;	/* firmware-owned fixed clock */
+
+	return clk_set_rate(clk, rate);
+}
 
 static const struct snd_pcm_hardware spacemit_pcm_hardware = {
 	.info			= SNDRV_PCM_INFO_INTERLEAVED |
 				  SNDRV_PCM_INFO_BATCH,
 	.formats		= SPACEMIT_PCM_FORMATS,
 	.rates			= SPACEMIT_PCM_RATES,
-	.rate_min		= SNDRV_PCM_RATE_8000,
-	.rate_max		= SNDRV_PCM_RATE_192000,
+	.rate_min		= SPACEMIT_PCM_MIN_RATE,
+	.rate_max		= SPACEMIT_PCM_MAX_RATE,
 	.channels_min		= 1,
 	.channels_max		= 4,
 	.buffer_bytes_max	= SPACEMIT_PCM_BUFFER_BYTES_MAX,
 	.period_bytes_min	= SPACEMIT_PCM_PEROID_BYTES_MIN,
 	.period_bytes_max	= SPACEMIT_PCM_PERIOD_BYTES_MAX,
-	.periods_min		= 4,
-	.periods_max		= 4,
+	.periods_min		= 2,
+	.periods_max		= 8,
 };
 
 static const struct snd_dmaengine_pcm_config spacemit_dmaengine_pcm_config = {
@@ -175,9 +214,16 @@ static int spacemit_i2s_startup(struct snd_pcm_substream *substream,
 	else
 		buf_size = i2s->buf_size / 2;
 
+	/*
+	 * Limit buffer bytes to keep DMA within the hardware ring buffer.
+	 * Use BUFFER_BYTES rather than PERIOD_BYTES so the constraint is
+	 * expressed once at the right level; ALSA derives period limits
+	 * from the combination of this and periods_min/max.
+	 */
 	snd_pcm_hw_constraint_minmax(substream->runtime,
-				     SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
-				     buf_size / 8, buf_size / 4);
+				     SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
+				     buf_size / 4, buf_size);
+
 
 	return 0;
 }
@@ -303,9 +349,11 @@ static int spacemit_i2s_hw_params(struct snd_pcm_substream *substream,
 		    params_rate(params) *
 		    slot_bits;
 
-	ret = clk_set_rate(i2s->clk, bclk_rate);
-	if (ret)
+	ret = spacemit_i2s_clk_set_rate(i2s, SPACEMIT_RI2S_CLK_FUNC, bclk_rate);
+	if (ret) {
+		dev_err(i2s->dev, "set bclk rate %lu failed: %d\n", bclk_rate, ret);
 		return ret;
+	}
 
 	i2s->alloc_dma_addr = substream->dma_buffer.addr;
 	i2s->alloc_dma_area = substream->dma_buffer.area;
@@ -345,9 +393,10 @@ static int spacemit_i2s_set_sysclk(struct snd_soc_dai *cpu_dai, int clk_id,
 	if (freq == 0)
 		return 0;
 
-	i2s->sysclk_freq = freq;
+	if (clk_id == SPACEMIT_RI2S_CLK_SYSCLK)
+		i2s->sysclk_freq = freq;
 
-	return clk_set_rate(i2s->sysclk, freq);
+	return spacemit_i2s_clk_set_rate(i2s, clk_id, freq);
 }
 
 static int spacemit_i2s_set_fmt(struct snd_soc_dai *cpu_dai,
@@ -466,8 +515,10 @@ static int spacemit_i2s_dai_probe(struct snd_soc_dai *dai)
 	snd_soc_dai_init_dma_data(dai,
 				  i2s->has_playback ? &i2s->playback_dma_data : NULL,
 				  i2s->has_capture ? &i2s->capture_dma_data : NULL);
-	reset_control_deassert(i2s->reset_sys);
-	reset_control_deassert(i2s->reset);
+	if (i2s->reset_sys)
+		reset_control_deassert(i2s->reset_sys);
+	if (i2s->reset)
+		reset_control_deassert(i2s->reset);
 	return 0;
 }
 
@@ -475,8 +526,10 @@ static int spacemit_i2s_dai_remove(struct snd_soc_dai *dai)
 {
 	struct spacemit_i2s_dev *i2s = snd_soc_dai_get_drvdata(dai);
 
-	reset_control_assert(i2s->reset);
-	reset_control_assert(i2s->reset_sys);
+	if (i2s->reset)
+		reset_control_assert(i2s->reset);
+	if (i2s->reset_sys)
+		reset_control_assert(i2s->reset_sys);
 	return 0;
 }
 
@@ -497,16 +550,16 @@ static struct snd_soc_dai_driver spacemit_i2s_dai = {
 		.channels_min = 1,
 		.channels_max = 4,
 		.rates = SPACEMIT_PCM_RATES,
-		.rate_min = SNDRV_PCM_RATE_8000,
-		.rate_max = SNDRV_PCM_RATE_48000,
+		.rate_min = SPACEMIT_PCM_MIN_RATE,
+		.rate_max = SPACEMIT_PCM_MAX_RATE,
 		.formats = SPACEMIT_PCM_FORMATS,
 	},
 	.capture = {
 		.channels_min = 1,
 		.channels_max = 4,
 		.rates = SPACEMIT_PCM_RATES,
-		.rate_min = SNDRV_PCM_RATE_8000,
-		.rate_max = SNDRV_PCM_RATE_48000,
+		.rate_min = SPACEMIT_PCM_MIN_RATE,
+		.rate_max = SPACEMIT_PCM_MAX_RATE,
 		.formats = SPACEMIT_PCM_FORMATS,
 	},
 	.symmetric_rate = 1,
@@ -516,17 +569,26 @@ static int spacemit_i2s_init_dai(struct spacemit_i2s_dev *i2s,
 				 struct snd_soc_dai_driver **dp,
 				 dma_addr_t addr)
 {
-	struct device_node *node = i2s->dev->of_node;
 	struct snd_soc_dai_driver *dai;
-	struct property *dma_names;
-	const char *dma_name;
+	int ret;
 
-	of_property_for_each_string(node, "dma-names", dma_names, dma_name) {
-		if (!strcmp(dma_name, "tx"))
-			i2s->has_playback = true;
-		if (!strcmp(dma_name, "rx"))
-			i2s->has_capture = true;
-	}
+	ret = device_property_match_string(i2s->dev, "dma-names", "tx");
+	if (ret < 0 && ret != -ENODATA) {
+		dev_err(i2s->dev, "failed to match string dma-names tx\n");
+		return ret;
+	} else if (ret >= 0)
+		i2s->has_playback = true;
+	else
+		i2s->has_playback = false;
+
+	ret = device_property_match_string(i2s->dev, "dma-names", "rx");
+	if (ret < 0 && ret != -ENODATA) {
+		dev_err(i2s->dev, "failed to match string dma-names rx\n");
+		return ret;
+	} else if (ret >= 0)
+		i2s->has_capture = true;
+	else
+		i2s->has_capture = false;
 
 	dai = devm_kmemdup(i2s->dev, &spacemit_i2s_dai,
 			   sizeof(*dai), GFP_KERNEL);
@@ -557,6 +619,23 @@ static int spacemit_i2s_init_dai(struct spacemit_i2s_dev *i2s,
 		i2s->capture_dma_data.addr = addr + RXD;
 	}
 
+	/* Fixed firmware clock: advertise the single supported rate. */
+	if (i2s->fixed_sample_rate) {
+		unsigned int rate_mask =
+			snd_pcm_rate_to_rate_bit(i2s->fixed_sample_rate);
+
+		if (i2s->has_playback) {
+			dai->playback.rates = rate_mask;
+			dai->playback.rate_min = i2s->fixed_sample_rate;
+			dai->playback.rate_max = i2s->fixed_sample_rate;
+		}
+		if (i2s->has_capture) {
+			dai->capture.rates = rate_mask;
+			dai->capture.rate_min = i2s->fixed_sample_rate;
+			dai->capture.rate_max = i2s->fixed_sample_rate;
+		}
+	}
+
 	if (dp)
 		*dp = dai;
 
@@ -581,16 +660,16 @@ static int spacemit_i2s_probe(struct platform_device *pdev)
 
 	i2s->dev = &pdev->dev;
 
-	i2s->sysclk = devm_clk_get_enabled(i2s->dev, "sysclk");
+	i2s->sysclk = devm_clk_get_optional_enabled(i2s->dev, "sysclk");
 	if (IS_ERR(i2s->sysclk))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->sysclk),
 				     "failed to enable sysclk\n");
 
-	i2s->bus = devm_clk_get_enabled(i2s->dev, "bus");
+	i2s->bus = devm_clk_get_optional_enabled(i2s->dev, "bus");
 	if (IS_ERR(i2s->bus))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->bus), "failed to enable bus clock\n");
 
-	i2s->clk = devm_clk_get_enabled(i2s->dev, "func");
+	i2s->clk = devm_clk_get_optional_enabled(i2s->dev, "func");
 	if (IS_ERR(i2s->clk))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->clk), "failed to enable func clock\n");
 
@@ -598,15 +677,18 @@ static int spacemit_i2s_probe(struct platform_device *pdev)
 	if (IS_ERR(i2s->base))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->base), "failed to map registers\n");
 
-	i2s->reset = devm_reset_control_get_exclusive(&pdev->dev, "reset");
+	i2s->reset = devm_reset_control_get_optional_exclusive(&pdev->dev, "reset");
 	if (IS_ERR(i2s->reset))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->reset),
 				     "failed to get reset control");
 
-	i2s->reset_sys = devm_reset_control_get_exclusive(&pdev->dev, "reset-sys");
+	i2s->reset_sys = devm_reset_control_get_optional_exclusive(&pdev->dev, "reset-sys");
 	if (IS_ERR(i2s->reset_sys))
 		return dev_err_probe(i2s->dev, PTR_ERR(i2s->reset_sys),
 				     "failed to get reset_sys control");
+
+	device_property_read_u32(i2s->dev, "spacemit,fixed-sample-rate",
+				 &i2s->fixed_sample_rate);
 
 	dev_set_drvdata(i2s->dev, i2s);
 
@@ -634,13 +716,20 @@ static int spacemit_i2s_suspend(struct device *dev)
 {
 	struct spacemit_i2s_dev *i2s = dev_get_drvdata(dev);
 
-	clk_set_rate(i2s->clk, 0);
-	clk_set_rate(i2s->sysclk, 0);
-	clk_disable_unprepare(i2s->clk);
-	clk_disable_unprepare(i2s->bus);
-	clk_disable_unprepare(i2s->sysclk);
-	reset_control_assert(i2s->reset);
-	reset_control_assert(i2s->reset_sys);
+	if (i2s->clk) {
+		clk_set_rate(i2s->clk, 0);
+		clk_disable_unprepare(i2s->clk);
+	}
+	if (i2s->sysclk) {
+		clk_set_rate(i2s->sysclk, 0);
+		clk_disable_unprepare(i2s->sysclk);
+	}
+	if (i2s->bus)
+		clk_disable_unprepare(i2s->bus);
+	if (i2s->reset)
+		reset_control_assert(i2s->reset);
+	if (i2s->reset_sys)
+		reset_control_assert(i2s->reset_sys);
 
 	return 0;
 }
@@ -649,12 +738,18 @@ static int spacemit_i2s_resume(struct device *dev)
 {
 	struct spacemit_i2s_dev *i2s = dev_get_drvdata(dev);
 
-	reset_control_deassert(i2s->reset_sys);
-	reset_control_deassert(i2s->reset);
-	clk_prepare_enable(i2s->sysclk);
-	clk_prepare_enable(i2s->bus);
-	clk_prepare_enable(i2s->clk);
-	clk_set_rate(i2s->sysclk, i2s->sysclk_freq);
+	if (i2s->reset_sys)
+		reset_control_deassert(i2s->reset_sys);
+	if (i2s->reset)
+		reset_control_deassert(i2s->reset);
+	if (i2s->sysclk)
+		clk_prepare_enable(i2s->sysclk);
+	if (i2s->bus)
+		clk_prepare_enable(i2s->bus);
+	if (i2s->clk)
+		clk_prepare_enable(i2s->clk);
+	if (i2s->sysclk)
+		clk_set_rate(i2s->sysclk, i2s->sysclk_freq);
 
 	return 0;
 }
@@ -670,11 +765,18 @@ static const struct of_device_id spacemit_i2s_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_i2s_of_match);
 
+static const struct acpi_device_id spacemit_ri2s_acpi_ids[] = {
+	{ "SPMT001A", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_ri2s_acpi_ids);
+
 static struct platform_driver spacemit_i2s_driver = {
 	.probe = spacemit_i2s_probe,
 	.driver = {
 		.name = "k3-ri2s",
 		.of_match_table = spacemit_i2s_of_match,
+		.acpi_match_table = ACPI_PTR(spacemit_ri2s_acpi_ids),
 #ifdef CONFIG_PM_SLEEP
 		.pm = &spacemit_i2s_pm_ops,
 #endif

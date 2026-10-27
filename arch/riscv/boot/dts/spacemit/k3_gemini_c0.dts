@@ -13,7 +13,7 @@
 
 / {
 	model = "SpacemiT K3 Gemini C0";
-	compatible = "spacemit,k3-gemini-c0";
+	compatible = "spacemit,k3-gemini-c0", "spacemit,k3";
 	cpus: cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;

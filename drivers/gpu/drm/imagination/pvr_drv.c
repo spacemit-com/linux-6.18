@@ -24,6 +24,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
 
+#include <linux/acpi.h>
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/fs.h>
@@ -1488,6 +1489,10 @@ static const struct pvr_device_data pvr_device_data_pwrseq = {
 	.pwr_ops = &pvr_power_sequence_ops_pwrseq,
 };
 
+static const struct pvr_device_data pvr_device_data_acpi = {
+	.pwr_ops = &pvr_power_sequence_ops_acpi,
+};
+
 static const struct of_device_id dt_match[] = {
 	{
 		.compatible = "thead,th1520-gpu",
@@ -1511,6 +1516,12 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static const struct acpi_device_id acpi_match[] __maybe_unused = {
+	{ "SPMT0004", (kernel_ulong_t)&pvr_device_data_acpi },
+	{}
+};
+MODULE_DEVICE_TABLE(acpi, acpi_match);
+
 static const struct dev_pm_ops pvr_pm_ops = {
 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
 };
@@ -1522,6 +1533,7 @@ static struct platform_driver pvr_driver = {
 		.name = PVR_DRIVER_NAME,
 		.pm = &pvr_pm_ops,
 		.of_match_table = dt_match,
+		.acpi_match_table = ACPI_PTR(acpi_match),
 	},
 };
 module_platform_driver(pvr_driver);

@@ -26,6 +26,7 @@ static inline void acpi_pci_link_init(void) {}
 #endif
 void acpi_processor_init(void);
 void acpi_platform_init(void);
+bool acpi_pnp_match_device(acpi_handle handle);
 void acpi_pnp_init(void);
 void acpi_int340x_thermal_init(void);
 int acpi_sysfs_init(void);
@@ -214,9 +215,14 @@ struct acpi_ec {
 	unsigned int queries_in_progress;
 	bool busy_polling;
 	unsigned int polling_guard;
+	bool io_translated;
+	bool io_xlat_required;
 };
 
 extern struct acpi_ec *first_ec;
+
+/* Exported for platform-specific EC SCI glue drivers (e.g. spacemit-k3-ec-sci) */
+void acpi_ec_notify_sci(struct acpi_ec *ec);
 
 /* If we find an EC via the ECDT, we need to keep a ptr to its context */
 /* External interfaces use first EC only, so remember */

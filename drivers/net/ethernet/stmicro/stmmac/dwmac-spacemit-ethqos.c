@@ -6,6 +6,7 @@
  *
  */
 
+#include <linux/acpi.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
@@ -23,6 +24,7 @@
 #endif
 #include "stmmac.h"
 #include "stmmac_platform.h"
+#include "dwmac-spacemit-acpi.h"
 
 #define DRIVER_NAME			"dwmac-spacemit-ethqos"
 
@@ -58,12 +60,12 @@ struct spacemit_ethqos {
 
 /**
  * struct spacemit_ethqos_ops - Spacemit platform glue ops
- * @devm_glue_parse_dt:        Parse platform data from DT (devm-managed)
+ * @devm_glue_parse_fw:        Parse platform data from firmware (devm-managed)
  * @devm_glue_bind_ops:        Install platform callbacks (devm-rollback)
  * @devm_glue_config_plat:     Program platform registers (devm-managed)
  */
 struct spacemit_ethqos_ops {
-	int (*devm_glue_parse_dt)(struct platform_device *pdev,
+	int (*devm_glue_parse_fw)(struct platform_device *pdev,
 				  struct spacemit_ethqos *eqos);
 	int (*devm_glue_bind_ops)(struct spacemit_ethqos *eqos);
 	int (*devm_glue_config_plat)(struct spacemit_ethqos *eqos);
@@ -85,10 +87,10 @@ static int devm_spacemit_glue_init(struct platform_device *pdev,
 	eqos->plat = plat_dat;
 	plat_dat->bsp_priv = eqos;
 
-	if (ops->devm_glue_parse_dt) {
-		ret = ops->devm_glue_parse_dt(pdev, eqos);
+	if (ops->devm_glue_parse_fw) {
+		ret = ops->devm_glue_parse_fw(pdev, eqos);
 		if (ret)
-			return dev_err_probe(dev, ret, "glue layer: dt parse failed\n");
+			return dev_err_probe(dev, ret, "glue layer: firmware parse failed\n");
 	}
 
 	if (ops->devm_glue_bind_ops) {
@@ -646,12 +648,66 @@ static int devm_k3_setup_plat(struct spacemit_ethqos *eqos)
 }
 
 static const struct spacemit_ethqos_ops k3_gmac_ops = {
-	.devm_glue_parse_dt = devm_k3_parse_dt,
+	.devm_glue_parse_fw = devm_k3_parse_dt,
 	.devm_glue_bind_ops = devm_k3_bind_plat_ops,
 	.devm_glue_config_plat = devm_k3_setup_plat,
 };
 
+static int k3_parse_acpi(struct platform_device *pdev,
+			 struct spacemit_ethqos *eqos)
+{
+	struct device *dev = &pdev->dev;
+
+	eqos->phy_iface = eqos->plat->phy_interface;
+
+	eqos->tx_clk_from_soc =
+		device_property_read_bool(dev, "spacemit,tx-clk-from-soc");
+	eqos->wol_irq_enable =
+		device_property_read_bool(dev, "spacemit,wake-irq-enable");
+
+	return 0;
+}
+
+static int k3_setup_plat_acpi(struct spacemit_ethqos *eqos)
+{
+	/*
+	 * K3 CTRL/DLINE registers and private clocks are configured by ACPI
+	 * firmware. Only apply the platform capabilities required by stmmac.
+	 */
+	k3_eqos_config_caps(eqos);
+
+	return 0;
+}
+
+static const struct spacemit_ethqos_ops k3_gmac_acpi_ops = {
+	.devm_glue_parse_fw = k3_parse_acpi,
+	.devm_glue_config_plat = k3_setup_plat_acpi,
+};
+
 /* TODO: add K4/K5/K6 SoC-specific GMAC macros/ops here in future */
+
+static struct plat_stmmacenet_data *
+devm_spacemit_probe_config(struct platform_device *pdev,
+			    struct stmmac_resources *stmmac_res)
+{
+	int ret;
+
+#if IS_ENABLED(CONFIG_ACPI)
+	if (has_acpi_companion(&pdev->dev)) {
+		ret = spacemit_get_platform_resources_acpi(pdev, stmmac_res);
+		if (ret)
+			return ERR_PTR(ret);
+
+		return devm_spacemit_probe_config_acpi(pdev, stmmac_res->mac);
+	}
+#endif
+
+	ret = stmmac_get_platform_resources(pdev, stmmac_res);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return devm_stmmac_probe_config_dt(pdev, stmmac_res->mac);
+}
 
 static int spacemit_ethqos_probe(struct platform_device *pdev)
 {
@@ -661,15 +717,11 @@ static int spacemit_ethqos_probe(struct platform_device *pdev)
 	const struct spacemit_ethqos_ops *ops;
 	int ret;
 
-	ops = of_device_get_match_data(dev);
+	ops = device_get_match_data(dev);
 	if (!ops)
-		return dev_err_probe(dev, -EINVAL, "no of_match data");
+		return dev_err_probe(dev, -EINVAL, "no match data");
 
-	ret = stmmac_get_platform_resources(pdev, &stmmac_res);
-	if (ret)
-		return ret;
-
-	plat_dat = devm_stmmac_probe_config_dt(pdev, stmmac_res.mac);
+	plat_dat = devm_spacemit_probe_config(pdev, &stmmac_res);
 	if (IS_ERR(plat_dat))
 		return PTR_ERR(plat_dat);
 
@@ -692,12 +744,21 @@ static const struct of_device_id spacemit_ethqos_match[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_ethqos_match);
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id spacemit_ethqos_acpi_match[] = {
+	{ "SPMT0008", (kernel_ulong_t)&k3_gmac_acpi_ops },
+	{}
+};
+MODULE_DEVICE_TABLE(acpi, spacemit_ethqos_acpi_match);
+#endif
+
 static struct platform_driver spacemit_ethqos_driver = {
 	.probe  = spacemit_ethqos_probe,
 	.driver = {
 		.name           = DRIVER_NAME,
 		.pm             = &stmmac_pltfr_pm_ops,
 		.of_match_table = spacemit_ethqos_match,
+		.acpi_match_table = ACPI_PTR(spacemit_ethqos_acpi_match),
 	},
 };
 module_platform_driver(spacemit_ethqos_driver);

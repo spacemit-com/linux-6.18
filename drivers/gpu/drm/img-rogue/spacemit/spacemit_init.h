@@ -54,6 +54,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 struct st_context {
 	PVRSRV_DEVICE_CONFIG    *dev_config;
 	struct clk          *gpu_clk;
+	IMG_BOOL            firmware_managed;
 	/* mutex protect for set power state */
 	struct mutex set_power_state;
 	IMG_BOOL            gpu_active;
@@ -65,7 +66,7 @@ struct st_context {
 
 struct st_context * RgxStInit(PVRSRV_DEVICE_CONFIG* psDevConfig);
 void RgxStUnInit(struct st_context *platform);
-void RgxResume(struct st_context *platform);
+int RgxResume(struct st_context *platform);
 void RgxSuspend(struct st_context *platform);
 PVRSRV_ERROR STPrePowerState(IMG_HANDLE hSysData,
 							 PVRSRV_SYS_POWER_STATE eNewPowerState,

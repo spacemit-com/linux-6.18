@@ -158,6 +158,17 @@ config ACPI_EC_DEBUGFS
 	  Thus this option is a debug option that helps to write ACPI drivers
 	  and can be used to identify ACPI code or EC firmware bugs.
 
+config ACPI_SPACEMIT_K3_EC_SCI
+	bool "SpacemiT K3 EC SCI notifier glue"
+	depends on SPACEMIT_ESPI_BUS && ACPI_EC
+	default y
+	help
+	  Bridges the SpacemiT K3 eSPI VW SCI event to the ACPI EC driver's
+	  interrupt handler, enabling interrupt-driven processing of EC _Qxx
+	  queries (battery notifications, thermal events, hotkeys, etc.).
+
+	  Say Y if you have a SpacemiT K3 board with an ACPI EC.
+
 config ACPI_AC
 	tristate "AC Adapter"
 	select POWER_SUPPLY

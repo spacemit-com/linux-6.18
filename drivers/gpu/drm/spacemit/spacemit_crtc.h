@@ -283,7 +283,7 @@ static inline struct spacemit_crtc *to_spacemit_crtc(struct drm_crtc *crtc)
 
 struct spacemit_hw_device;
 struct dpu_core_ops {
-	int (*parse_dt)(struct spacemit_crtc *a_crtc, struct device_node *np);
+	int (*parse_fw)(struct spacemit_crtc *a_crtc, struct device *dev);
 	u32 (*version)(struct spacemit_crtc *a_crtc);
 	int (*init)(struct spacemit_crtc *a_crtc);
 	void (*uninit)(struct spacemit_crtc *a_crtc);

@@ -208,7 +208,9 @@ config DWMAC_SOPHGO
 
 config DWMAC_SPACEMIT_ETHQOS
 	tristate "Spacemit ETHQOS support"
-	depends on OF && (SOC_SPACEMIT || COMPILE_TEST)
+	depends on (OF || ACPI) && (SOC_SPACEMIT || COMPILE_TEST)
+	depends on COMMON_CLK
+	select MFD_SYSCON if OF
 	help
 	  Support for the Spacemit ETHQOS core.
 
