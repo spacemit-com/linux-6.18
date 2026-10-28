@@ -5,6 +5,21 @@
 
 comment "SPACEMIT K3 Camera Sensor"
 
+config SPACEMIT_K3_CAM_XC7160
+	tristate "XC7160 ISP with SC8238 sensor"
+	depends on SPACEMIT_K3_CCIC && I2C
+	select MEDIA_CONTROLLER
+	select V4L2_ASYNC
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This driver supports the XC7160 ISP connected to an SC8238
+	  sensor. Processed images are transmitted over MIPI CSI-2
+	  using the UYVY YUV422 format.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called xc7160_sensor.
+
 config SPACEMIT_K3_CAM_IMX219
 	tristate "Sony IMX219 sensor support for K3"
 	depends on SPACEMIT_K3_CCIC && I2C
