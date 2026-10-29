@@ -485,6 +485,25 @@ config BT_VIRTIO
 	  Say Y here to compile support for HCI over Virtio into the
 	  kernel or say M to compile as a module.
 
+config BT_HCIUART_AIC
+	tristate "AIC protocol support"
+	depends on BT_HCIUART
+	depends on SERIAL_DEV_BUS
+	depends on AIC8800_BSP
+	select BT_HCIUART_H4
+	help
+	  AIC8800 (e.g. AIC8800D80X2) is an SDIO WiFi + UART Bluetooth combo
+	  chip.  Its Bluetooth core speaks plain H4 over a 4-wire UART, while
+	  the AIC SDIO BSP driver downloads the firmware and programs the UART
+	  parameters, so this driver only powers the BT subsystem and opens
+	  the port with matching settings.
+
+	  It binds to a "bluetooth" child node of the BT UART, compatible
+	  "aicsemi,aic8800-bt".
+
+	  Say Y here to compile support for AIC Bluetooth UART device into
+	  the kernel, or say M here to compile as a module (hci_aic).
+
 config BT_NXPUART
 	tristate "NXP protocol support"
 	depends on BT_HCIUART

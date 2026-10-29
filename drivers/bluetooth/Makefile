@@ -33,6 +33,8 @@ obj-$(CONFIG_BT_VIRTIO)		+= virtio_bt.o
 obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
 
 obj-$(CONFIG_BT_HCIUART_NOKIA)	+= hci_nokia.o
+CFLAGS_hci_aic.o += -I$(srctree)/drivers/net/wireless/aicsemi/aic8800/aic8800_bsp
+obj-$(CONFIG_BT_HCIUART_AIC)	+= hci_aic.o
 
 obj-$(CONFIG_BT_HCIRSI)		+= btrsi.o
 
