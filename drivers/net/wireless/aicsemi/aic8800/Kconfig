@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# AIC8800 series WiFi
+#
+# Only SDIO is offered: USB/PCIe have no boot loader and rwnx_mod_init()
+# calls aicbsp_set_subsys() unconditionally, so such builds do not link.
+
+config AIC_WLAN_SUPPORT
+	bool "AIC wireless support"
+	depends on WLAN
+	help
+	  Build support for Aicsemi AIC8800 series WiFi chips.  The series is
+	  a SDIO WiFi plus UART Bluetooth combo; the Bluetooth side is driven
+	  by BT_HCIUART_AIC, which needs the boot loader built here.
+
+	  Say N unless you have such a chip.
+
+if AIC_WLAN_SUPPORT
+
+config AIC_INTF_SDIO
+	bool "SDIO interface support"
+	depends on MMC
+	default y
+	help
+	  Support AIC8800 chips on SDIO.  The chip comes up in boot ROM state,
+	  so this bus needs the aic8800_bsp loader to push the firmware over
+	  SDIO before the functional driver can bind to it.
+
+	  This is the only bus the driver supports; there is no USB or PCIe
+	  boot loader.
+
+config AIC8800_BSP
+	tristate "AIC8800 boot loader (SDIO only)"
+	depends on AIC_INTF_SDIO
+	default y
+	help
+	  Powers the chip, downloads the firmware and programs the BT UART
+	  parameters, then hands the SDIO function over to the functional
+	  driver.  The Bluetooth core is configured here as well, so
+	  BT_HCIUART_AIC depends on this symbol.
+
+	  Say Y to build it into the kernel, or M to build it as a module.
+	  Note that the functional driver needs to load after this one either
+	  way, so M is the usual choice.
+
+source "drivers/net/wireless/aicsemi/aic8800/aic8800_fdrv/Kconfig"
+
+endif # AIC_WLAN_SUPPORT

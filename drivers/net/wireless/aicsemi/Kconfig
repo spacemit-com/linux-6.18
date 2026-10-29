@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Aicsemi (AIC) wireless chips
+
+menuconfig WLAN_VENDOR_AICSEMI
+	bool "Aicsemi devices"
+	default y
+	depends on WLAN
+	help
+	  This section contains drivers for Aicsemi (AIC) wireless chips.
+	  These are SDIO WiFi plus UART Bluetooth combo devices, driven by
+	  the aic8800 boot loader and functional driver.
+
+	  If you have such a chip, say Y here.
+
+if WLAN_VENDOR_AICSEMI
+
+source "drivers/net/wireless/aicsemi/aic8800/Kconfig"
+
+endif # WLAN_VENDOR_AICSEMI

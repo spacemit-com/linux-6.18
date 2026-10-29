@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config AIC8800_WLAN_SUPPORT
+	tristate "AIC8800 wlan support"
+	depends on AIC8800_BSP
+	help
+	  Build the AIC8800 functional WiFi driver.  It talks to the chip
+	  through the SDIO function that aic8800_bsp has set up, and provides
+	  a cfg80211/mac80211 based netdev.
+
+	  The boot loader comes up first and loads the firmware over SDIO, so
+	  this driver is only useful together with CONFIG_AIC8800_BSP.  To
+	  compile it as a module, say M here.
