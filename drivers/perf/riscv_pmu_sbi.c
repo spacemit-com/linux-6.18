@@ -401,12 +401,21 @@ static void pmu_sbi_check_std_events(struct work_struct *work)
 {
 	int ret;
 
-	if (sbi_v3_available) {
-		ret = pmu_sbi_check_event_info();
-		if (ret)
-			pr_err("pmu_sbi_check_event_info failed with error %d\n", ret);
+        /*
+         * TODO: Enable this block and remove the direct call
+         * below once SBI version is updated to v3.0.
+         *
+	 * if (sbi_v3_available) {
+	 * 	ret = pmu_sbi_check_event_info();
+	 * 	if (ret)
+	 * 		pr_err("pmu_sbi_check_event_info failed with error %d\n", ret);
+	 * 	return;
+	 * }
+	 */
+
+	ret = pmu_sbi_check_event_info();
+	if (!ret)
 		return;
-	}
 
 	for (int i = 0; i < ARRAY_SIZE(pmu_hw_event_map); i++)
 		pmu_sbi_check_event(&pmu_hw_event_map[i]);
