@@ -4806,7 +4806,9 @@ static int ufshcd_change_power_mode(struct ufs_hba *hba,
 #if defined(CONFIG_SCSI_UFS_SPACEMIT_K3)
 	ret = ufshcd_uic_change_pwr_mode(hba, FASTAUTO_MODE << 4 |
 					 FASTAUTO_MODE);
-	mdelay(100);
+	if (ret)
+		return ret;
+	mdelay(1);
 	ret = ufshcd_uic_change_pwr_mode(hba, FAST_MODE << 4 |
 					 FAST_MODE);
 #else
