@@ -200,7 +200,7 @@ static unsigned int aplic_msi_ie_words(struct aplic_priv *priv)
 	return DIV_ROUND_UP(priv->nr_irqs + 1, 32);
 }
 
-static int aplic_msi_syscore_suspend(void)
+static int aplic_msi_syscore_suspend(void *data)
 {
 	struct aplic_msi_saved *s;
 	unsigned int i;
@@ -228,7 +228,7 @@ static int aplic_msi_syscore_suspend(void)
 	return 0;
 }
 
-static void aplic_msi_syscore_resume(void)
+static void aplic_msi_syscore_resume(void *data)
 {
 	struct aplic_msi_saved *s;
 	unsigned int i;
@@ -263,9 +263,13 @@ static void aplic_msi_syscore_resume(void)
 	}
 }
 
-static struct syscore_ops aplic_msi_syscore_ops = {
+static const struct syscore_ops aplic_msi_syscore_ops = {
 	.suspend	= aplic_msi_syscore_suspend,
 	.resume		= aplic_msi_syscore_resume,
+};
+
+static struct syscore aplic_msi_syscore = {
+	.ops = &aplic_msi_syscore_ops,
 };
 
 static void aplic_msi_saved_del(void *data)
@@ -301,7 +305,7 @@ static int aplic_msi_syscore_register(struct aplic_priv *priv)
 		return rc;
 
 	if (!registered) {
-		register_syscore_ops(&aplic_msi_syscore_ops);
+		register_syscore(&aplic_msi_syscore);
 		registered = true;
 	}
 
