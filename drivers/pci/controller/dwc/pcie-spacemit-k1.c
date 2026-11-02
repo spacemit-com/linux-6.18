@@ -1164,9 +1164,13 @@ static int k1_pcie_probe(struct platform_device *pdev)
 
 	pcie_iommu_bypass_setup(k1);
 
+	/*
+	 * There is no dw_pcie_rp::use_linkup_irq any more: dw_pcie_host_init()
+	 * always calls dw_pcie_wait_for_link(), because skipping the wait broke
+	 * enumeration behind PCIe switches.  The link up IRQ below still
+	 * triggers a rescan for a link that comes up later.
+	 */
 	irq = platform_get_irq_byname_optional(pdev, "pcie_irq");
-	if (irq > 0)
-		pp->use_linkup_irq = true;
 
 	if (device_property_read_bool(dev, "wakeup-source"))
 		k1->wakeup_irq = platform_get_irq_byname_optional(pdev, "wakeup");
