@@ -451,7 +451,7 @@ static struct notifier_block spacemit_rproc_pm_nb = {
 	.notifier_call = spacemit_rproc_pm_notifier,
 };
 
-static int spacemit_rproc_syscore_suspend(void)
+static int spacemit_rproc_syscore_suspend(void *data)
 {
 	int ret;
 
@@ -487,7 +487,7 @@ static int spacemit_rproc_syscore_suspend(void)
 	return 0;
 }
 
-static void spacemit_rproc_syscore_resume(void)
+static void spacemit_rproc_syscore_resume(void *data)
 {
 	u32 magic;
 	int ret;
@@ -531,9 +531,13 @@ static void spacemit_rproc_syscore_resume(void)
 		pr_err("k3-rproc: rcpu snapshot restore failed (%d), rcpu state undefined\n", ret);
 }
 
-static struct syscore_ops spacemit_rcpu0_syscore_ops = {
+static const struct syscore_ops spacemit_rcpu0_syscore_ops = {
 	.suspend = spacemit_rproc_syscore_suspend,
 	.resume  = spacemit_rproc_syscore_resume,
+};
+
+static struct syscore spacemit_rcpu0_syscore = {
+	.ops = &spacemit_rcpu0_syscore_ops,
 };
 
 static int spacemit_rproc_snap_rcop_init(struct device *dev)
@@ -747,7 +751,7 @@ static int spacemit_rproc_probe(struct platform_device *pdev)
 			return -ENOMEM;
 		}
 		register_pm_notifier(&spacemit_rproc_pm_nb);
-		register_syscore_ops_first(&spacemit_rcpu0_syscore_ops);
+		register_syscore_first(&spacemit_rcpu0_syscore);
 #endif /* CONFIG_HIBERNATION */
 	}
 
@@ -795,7 +799,7 @@ err_mbox:
 err_hiber:
 #ifdef CONFIG_HIBERNATION
 	if (!of_node_name_eq(np, "rcpu_rproc0")) {
-		unregister_syscore_ops(&spacemit_rcpu0_syscore_ops);
+		unregister_syscore(&spacemit_rcpu0_syscore);
 		unregister_pm_notifier(&spacemit_rproc_pm_nb);
 		spacemit_rproc_regions_free();
 	}
@@ -819,7 +823,6 @@ static void spacemit_rproc_remove(struct platform_device *pdev)
 {
 	int i = 0;
 	struct rproc *rproc = platform_get_drvdata(pdev);
-	struct device_node *np = pdev->dev.of_node;
 	struct spacemit_rproc *ddata;
 
 	if (!rproc)
@@ -842,8 +845,8 @@ static void spacemit_rproc_remove(struct platform_device *pdev)
 	ddata->rsc_table_ptr = NULL;
 
 #ifdef CONFIG_HIBERNATION
-	if (!of_node_name_eq(np, "rcpu_rproc0")) {
-		unregister_syscore_ops(&spacemit_rcpu0_syscore_ops);
+	if (!of_node_name_eq(pdev->dev.of_node, "rcpu_rproc0")) {
+		unregister_syscore(&spacemit_rcpu0_syscore);
 		unregister_pm_notifier(&spacemit_rproc_pm_nb);
 		spacemit_rproc_regions_free();
 	}
