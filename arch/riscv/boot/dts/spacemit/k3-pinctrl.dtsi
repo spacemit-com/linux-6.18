@@ -2850,14 +2850,14 @@
 				 <K3_PADCONF(126, 1)>;	/* mmc2 cmd */
 
 			bias-pull-up;			/* normal pull-up */
-			drive-strength = <25>;		/* DS8 */
+			drive-strength = <7>;		/* DS3 */
 		};
 
 		mmc2-1-pins {
 			pinmux = <K3_PADCONF(127, 1)>;	/* mmc2 clk */
 
 			bias-pull-down;			/* normal pull-down */
-			drive-strength = <25>;		/* DS8 */
+			drive-strength = <6>;		/* DS2 */
 		};
 	};
 
