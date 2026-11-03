@@ -1,3 +1,4 @@
+#include <linux/acpi.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -9,6 +10,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 
@@ -75,14 +77,304 @@ static int tcm_parse_cpu_mask(struct device_node *tcm_node, u64 *mask)
 	return i == 0 ? -ENOENT : 0;
 }
 
+static int tcm_finalize_blocks(struct platform_device *pdev,
+			       struct tcm_direct_dev *tcm, size_t block_num)
+{
+	struct resource *parent_res;
+	size_t i;
+
+	parent_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!parent_res)
+		return -EINVAL;
+
+	if (!block_num)
+		return -EINVAL;
+
+	tcm->phys = tcm->blocks[0].phys;
+	tcm->block_size = tcm->blocks[0].size;
+
+	for (i = 0; i < block_num; i++) {
+		if (tcm->blocks[i].phys < parent_res->start ||
+		    tcm->blocks[i].phys + tcm->blocks[i].size >
+		    parent_res->end + 1)
+			return -EINVAL;
+
+		if (tcm->blocks[i].size != tcm->block_size) {
+			dev_err(&pdev->dev,
+				"direct mmap layout requires equal-sized blocks, block%zu size=0x%zx expected=0x%zx\n",
+				i, tcm->blocks[i].size, tcm->block_size);
+			return -EINVAL;
+		}
+	}
+
+	tcm->block_num = block_num;
+	tcm->size = tcm->block_size * tcm->block_num;
+	return 0;
+}
+
+static int tcm_collect_of_blocks(struct platform_device *pdev,
+				 struct tcm_direct_dev *tcm, size_t child_count)
+{
+	struct device_node *np = pdev->dev.of_node;
+	size_t block_idx = 0;
+
+	for_each_available_child_of_node_scoped(np, child) {
+		struct resource child_res;
+		u64 cpu_affinity_mask = 0;
+		int ret;
+
+		if (block_idx >= child_count)
+			break;
+
+		ret = of_address_to_resource(child, 0, &child_res);
+		if (ret < 0)
+			return ret;
+
+		tcm->blocks[block_idx].phys = child_res.start;
+		tcm->blocks[block_idx].size = resource_size(&child_res);
+		if (tcm_parse_cpu_mask(child, &cpu_affinity_mask) == 0)
+			tcm->blocks[block_idx].cpu_affinity_mask =
+				cpu_affinity_mask;
+		block_idx++;
+	}
+
+	return block_idx;
+}
+
+#ifdef CONFIG_ACPI
+struct tcm_acpi_crs_ctx {
+	struct resource res;
+	unsigned int count;
+};
+
+static acpi_status tcm_acpi_crs_cb(struct acpi_resource *ares, void *context)
+{
+	struct tcm_acpi_crs_ctx *ctx = context;
+	struct resource_win win;
+
+	memset(&win, 0, sizeof(win));
+
+	if (!acpi_dev_resource_memory(ares, &win.res) &&
+	    !acpi_dev_resource_address_space(ares, &win) &&
+	    !acpi_dev_resource_ext_address_space(ares, &win))
+		return AE_OK;
+
+	if (!(win.res.flags & IORESOURCE_MEM))
+		return AE_OK;
+
+	ctx->res = win.res;
+	ctx->count++;
+
+	return AE_OK;
+}
+
+static int tcm_acpi_read_prop_u64(acpi_handle handle, const char *name,
+				  u64 *val)
+{
+	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
+	union acpi_object *dsd, *prop, *key, *value;
+	acpi_status status;
+	unsigned int i;
+
+	status = acpi_evaluate_object(handle, "_DSD", NULL, &buf);
+	if (ACPI_FAILURE(status) || !buf.pointer)
+		return -ENODEV;
+
+	dsd = buf.pointer;
+	if (dsd->type != ACPI_TYPE_PACKAGE || dsd->package.count < 2 ||
+	    dsd->package.elements[1].type != ACPI_TYPE_PACKAGE)
+		goto bad;
+
+	for (i = 0; i < dsd->package.elements[1].package.count; i++) {
+		prop = &dsd->package.elements[1].package.elements[i];
+		if (prop->type != ACPI_TYPE_PACKAGE || prop->package.count != 2)
+			continue;
+		key = &prop->package.elements[0];
+		value = &prop->package.elements[1];
+		if (key->type != ACPI_TYPE_STRING ||
+		    strcmp(key->string.pointer, name))
+			continue;
+		if (value->type != ACPI_TYPE_INTEGER)
+			goto bad;
+		*val = value->integer.value;
+		kfree(buf.pointer);
+		return 0;
+	}
+
+bad:
+	kfree(buf.pointer);
+	return -EINVAL;
+}
+
+/*
+ * Check whether @handle describes a block of this layout and optionally fill
+ * @block from it. Return 0 if it is a block, -ENOENT if it is not part of the
+ * layout, or another negative error code if it is a malformed block.
+ *
+ * The same predicate is used for counting and filling so that both walks skip
+ * the same children and agree on the block order.
+ */
+static int tcm_acpi_get_block(acpi_handle handle, struct resource *parent,
+			      struct tcm_block *block)
+{
+	struct tcm_acpi_crs_ctx ctx = { 0 };
+	unsigned long long sta;
+	acpi_status status;
+	u64 mask = 0;
+
+	status = acpi_bus_get_status_handle(handle, &sta);
+	if (ACPI_FAILURE(status))
+		return -ENOENT;
+	/* Same test as acpi_device_is_present()/acpi_device_is_enabled(). */
+	if (!(sta & (ACPI_STA_DEVICE_PRESENT | ACPI_STA_DEVICE_FUNCTIONING)) ||
+	    !(sta & ACPI_STA_DEVICE_ENABLED))
+		return -ENOENT;
+
+	if (!acpi_has_method(handle, METHOD_NAME__CRS))
+		return -ENOENT;
+
+	status = acpi_walk_resources(handle, METHOD_NAME__CRS,
+				     tcm_acpi_crs_cb, &ctx);
+	if (ACPI_FAILURE(status))
+		return -EINVAL;
+
+	if (!ctx.count)
+		return -ENOENT;
+	if (ctx.count > 1) {
+		acpi_handle_err(handle, "expected exactly one memory resource in _CRS\n");
+		return -EINVAL;
+	}
+
+	/* Ranges outside the parent window are not blocks of this layout. */
+	if (ctx.res.start < parent->start || ctx.res.end > parent->end)
+		return -ENOENT;
+
+	if (block) {
+		block->phys = ctx.res.start;
+		block->size = resource_size(&ctx.res);
+		tcm_acpi_read_prop_u64(handle, "cpu-affinity-mask", &mask);
+		block->cpu_affinity_mask = mask;
+	}
+
+	return 0;
+}
+
+struct tcm_acpi_ctx {
+	struct resource parent;
+	struct tcm_block *blocks;
+	size_t count;
+	size_t idx;
+	int err;
+};
+
+static acpi_status tcm_acpi_count_cb(acpi_handle handle, u32 level,
+				     void *context, void **ret_val)
+{
+	struct tcm_acpi_ctx *ac = context;
+	int ret;
+
+	ret = tcm_acpi_get_block(handle, &ac->parent, NULL);
+	if (!ret) {
+		ac->count++;
+	} else if (ret != -ENOENT) {
+		ac->err = ret;
+		return AE_CTRL_TERMINATE;
+	}
+
+	return AE_OK;
+}
+
+static acpi_status tcm_acpi_fill_cb(acpi_handle handle, u32 level,
+				    void *context, void **ret_val)
+{
+	struct tcm_acpi_ctx *ac = context;
+	int ret;
+
+	/* The count walk has already validated every child. */
+	if (ac->err)
+		return AE_CTRL_TERMINATE;
+
+	if (ac->idx >= ac->count) {
+		ac->err = -EINVAL;
+		return AE_CTRL_TERMINATE;
+	}
+
+	ret = tcm_acpi_get_block(handle, &ac->parent, &ac->blocks[ac->idx]);
+	if (ret == -ENOENT)
+		return AE_OK;
+	if (ret) {
+		ac->err = ret;
+		return AE_CTRL_TERMINATE;
+	}
+
+	ac->idx++;
+
+	return AE_OK;
+}
+
+static int tcm_acpi_count_blocks(struct platform_device *pdev,
+				 struct resource *parent)
+{
+	acpi_handle handle = ACPI_HANDLE(&pdev->dev);
+	struct tcm_acpi_ctx ac = { .parent = *parent };
+	acpi_status status;
+
+	if (!handle)
+		return 0;
+
+	status = acpi_walk_namespace(ACPI_TYPE_DEVICE, handle, 1,
+				     tcm_acpi_count_cb, NULL, &ac, NULL);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+	if (ac.err)
+		return ac.err;
+
+	return ac.count;
+}
+
+static int tcm_collect_acpi_blocks(struct platform_device *pdev,
+				   struct tcm_direct_dev *tcm,
+				   struct resource *parent, size_t child_count)
+{
+	struct tcm_acpi_ctx ac = { .parent = *parent };
+	acpi_handle handle = ACPI_HANDLE(&pdev->dev);
+	acpi_status status;
+
+	if (!handle)
+		return 0;
+
+	ac.blocks = tcm->blocks;
+	ac.count = child_count;
+
+	status = acpi_walk_namespace(ACPI_TYPE_DEVICE, handle, 1,
+				     tcm_acpi_fill_cb, NULL, &ac, NULL);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+	if (ac.err)
+		return ac.err;
+
+	return ac.idx;
+}
+#else
+static int tcm_acpi_count_blocks(struct platform_device *pdev,
+				 struct resource *parent)
+{
+	return 0;
+}
+
+static int tcm_collect_acpi_blocks(struct platform_device *pdev,
+				   struct tcm_direct_dev *tcm,
+				   struct resource *parent, size_t child_count)
+{
+	return -ENODEV;
+}
+#endif
+
 static int tcm_parse_layout(struct platform_device *pdev,
 			    struct tcm_direct_dev *tcm)
 {
 	struct resource *parent_res;
-	struct device_node *np = pdev->dev.of_node;
-	struct device_node *child;
-	size_t child_count;
-	size_t block_idx = 0;
+	int child_count;
 	int ret;
 
 	parent_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -95,7 +387,13 @@ static int tcm_parse_layout(struct platform_device *pdev,
 	tcm->block_num = 1;
 	tcm->blocks = NULL;
 
-	child_count = np ? of_get_available_child_count(np) : 0;
+	if (pdev->dev.of_node)
+		child_count = of_get_available_child_count(pdev->dev.of_node);
+	else
+		child_count = tcm_acpi_count_blocks(pdev, parent_res);
+	if (child_count < 0)
+		return child_count;
+
 	if (!child_count) {
 		tcm->blocks = devm_kcalloc(&pdev->dev, 1,
 					   sizeof(*tcm->blocks),
@@ -113,41 +411,15 @@ static int tcm_parse_layout(struct platform_device *pdev,
 	if (!tcm->blocks)
 		return -ENOMEM;
 
-	for_each_available_child_of_node(np, child) {
-		struct resource child_res;
-		size_t child_size;
-		u64 cpu_affinity_mask = 0;
+	if (pdev->dev.of_node)
+		ret = tcm_collect_of_blocks(pdev, tcm, child_count);
+	else
+		ret = tcm_collect_acpi_blocks(pdev, tcm, parent_res,
+					      child_count);
+	if (ret < 0)
+		return ret;
 
-		ret = of_address_to_resource(child, 0, &child_res);
-		if (ret < 0)
-			return ret;
-
-		if (child_res.start < parent_res->start ||
-		    child_res.end > parent_res->end)
-			return -EINVAL;
-
-		child_size = resource_size(&child_res);
-		if (!block_idx) {
-			tcm->phys = child_res.start;
-			tcm->block_size = child_size;
-		} else if (child_size != tcm->block_size) {
-			dev_err(&pdev->dev,
-				"direct mmap layout requires equal-sized blocks, block%zu size=0x%zx expected=0x%zx\n",
-				block_idx, child_size, tcm->block_size);
-			return -EINVAL;
-		}
-
-		tcm->blocks[block_idx].phys = child_res.start;
-		tcm->blocks[block_idx].size = child_size;
-		if (tcm_parse_cpu_mask(child, &cpu_affinity_mask) == 0)
-			tcm->blocks[block_idx].cpu_affinity_mask =
-				cpu_affinity_mask;
-		block_idx++;
-	}
-
-	tcm->block_num = block_idx;
-	tcm->size = tcm->block_size * tcm->block_num;
-	return 0;
+	return tcm_finalize_blocks(pdev, tcm, ret);
 }
 
 static int tcm_open(struct inode *inode, struct file *file)
@@ -272,6 +544,12 @@ static const struct of_device_id tcm_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, tcm_dt_ids);
 
+static const struct acpi_device_id tcm_acpi_ids[] = {
+	{ "SPMT001C", 0 },
+	{}
+};
+MODULE_DEVICE_TABLE(acpi, tcm_acpi_ids);
+
 static int tcm_probe(struct platform_device *pdev)
 {
 	struct tcm_direct_dev *tcm;
@@ -319,6 +597,7 @@ static struct platform_driver tcm_driver = {
 	.driver = {
 		.name = TCM_NAME,
 		.of_match_table = tcm_dt_ids,
+		.acpi_match_table = ACPI_PTR(tcm_acpi_ids),
 	},
 	.probe = tcm_probe,
 	.remove = tcm_remove,
