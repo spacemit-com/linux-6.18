@@ -1,0 +1,227 @@
+[
+  {
+    "EventName": "X100-conditional-branch-instructions",
+    "ConfigCode": "0x0000000000000001",
+    "BriefDescription": "Conditional branch instructions"
+  },
+  {
+    "EventName": "X100-conditional-branch-misses",
+    "ConfigCode": "0x0000000000000002",
+    "BriefDescription": "Conditional branch mispredictions"
+  },
+  {
+    "EventName": "X100-L1D-load-miss",
+    "ConfigCode": "0x0000000000000005",
+    "BriefDescription": "L1 data cache load miss"
+  },
+  {
+    "EventName": "X100-L1D-loads",
+    "ConfigCode": "0x0000000000000006",
+    "BriefDescription": "L1 data cache loads"
+  },
+  {
+    "EventName": "X100-L1D-prefetch-misses",
+    "ConfigCode": "0x0000000000000007",
+    "BriefDescription": "L1 data cache prefetch misses"
+  },
+  {
+    "EventName": "X100-L1D-prefetches",
+    "ConfigCode": "0x0000000000000008",
+    "BriefDescription": "L1 data cache prefetches"
+  },
+  {
+    "EventName": "X100-L1D-store-miss",
+    "ConfigCode": "0x0000000000000009",
+    "BriefDescription": "L1 data cache store miss"
+  },
+  {
+    "EventName": "X100-L1D-stores",
+    "ConfigCode": "0x000000000000000a",
+    "BriefDescription": "L1 data cache stores"
+  },
+  {
+    "EventName": "X100-L1I-load-miss",
+    "ConfigCode": "0x000000000000000b",
+    "BriefDescription": "L1 instruction cache load miss"
+  },
+  {
+    "EventName": "X100-L1I-loads",
+    "ConfigCode": "0x000000000000000c",
+    "BriefDescription": "L1 instruction cache loads"
+  },
+  {
+    "EventName": "X100-L2-cache-accesses",
+    "ConfigCode": "0x0000000000000010",
+    "BriefDescription": "L2 cache accesses"
+  },
+  {
+    "EventName": "X100-L2-cache-misses",
+    "ConfigCode": "0x0000000000000011",
+    "BriefDescription": "L2 cache misses"
+  },
+  {
+    "EventName": "X100-L2-load-alloc",
+    "ConfigCode": "0x0000000000000012",
+    "BriefDescription": "L2 cache read request allocations due to insufficient resources"
+  },
+  {
+    "EventName": "X100-L2-load-alloc-stalls",
+    "ConfigCode": "0x0000000000000013",
+    "BriefDescription": "Stalls due to L2 cache read request allocations"
+  },
+  {
+    "EventName": "X100-L2-store-alloc",
+    "ConfigCode": "0x0000000000000014",
+    "BriefDescription": "L2 cache write request allocations due to insufficient resources"
+  },
+  {
+    "EventName": "X100-L2-store-alloc-stalls",
+    "ConfigCode": "0x0000000000000015",
+    "BriefDescription": "Stalls due to L2 cache write request allocations"
+  },
+  {
+    "EventName": "X100-dTLB-loads",
+    "ConfigCode": "0x0000000000000016",
+    "BriefDescription": "L1 data TLB loads"
+  },
+  {
+    "EventName": "X100-L2-TLB-prefetch-misses",
+    "ConfigCode": "0x0000000000000017",
+    "BriefDescription": "L2 TLB prefetch misses"
+  },
+  {
+    "EventName": "X100-L2-TLB-prefetches",
+    "ConfigCode": "0x0000000000000018",
+    "BriefDescription": "L2 TLB prefetches"
+  },
+  {
+    "EventName": "X100-DTLB-store-misses",
+    "ConfigCode": "0x0000000000000019",
+    "BriefDescription": "Data TLB store misses"
+  },
+  {
+    "EventName": "X100-dTLB-stores",
+    "ConfigCode": "0x000000000000001a",
+    "BriefDescription": "L1 data TLB stores"
+  },
+  {
+    "EventName": "X100-ITLB-load-misses",
+    "ConfigCode": "0x000000000000001b",
+    "BriefDescription": "Instruction TLB load misses"
+  },
+  {
+    "EventName": "X100-cycles",
+    "ConfigCode": "0x000000000000001e",
+    "BriefDescription": "CPU cycles"
+  },
+  {
+    "EventName": "X100-instructions",
+    "ConfigCode": "0x000000000000001f",
+    "BriefDescription": "Retired instructions"
+  },
+  {
+    "EventName": "X100-cpu-m-cycles",
+    "ConfigCode": "0x0000000000000020",
+    "BriefDescription": "Cycles while executing in M-mode"
+  },
+  {
+    "EventName": "X100-cpu-s-cycles",
+    "ConfigCode": "0x0000000000000021",
+    "BriefDescription": "Cycles while executing in S-mode"
+  },
+  {
+    "EventName": "X100-cpu-u-cycles",
+    "ConfigCode": "0x0000000000000022",
+    "BriefDescription": "Cycles while executing in U-mode"
+  },
+  {
+    "EventName": "X100-DTLB-access-misses",
+    "ConfigCode": "0x0000000000000024",
+    "BriefDescription": "Data TLB access misses"
+  },
+  {
+    "EventName": "X100-L2-TLB-access-misses",
+    "ConfigCode": "0x0000000000000025",
+    "BriefDescription": "L2 TLB access misses"
+  },
+  {
+    "EventName": "X100-indirect-branch-misses",
+    "ConfigCode": "0x0000000000000026",
+    "BriefDescription": "Indirect branch mispredictions"
+  },
+  {
+    "EventName": "X100-indirect-branch-instructions",
+    "ConfigCode": "0x0000000000000027",
+    "BriefDescription": "Indirect branch instructions"
+  },
+  {
+    "EventName": "X100-speculation-failures",
+    "ConfigCode": "0x0000000000000028",
+    "BriefDescription": "Speculation failures"
+  },
+  {
+    "EventName": "X100-store-instructions-retired",
+    "ConfigCode": "0x0000000000000029",
+    "BriefDescription": "Store instructions retired"
+  },
+  {
+    "EventName": "X100-speculative-issue-failures",
+    "ConfigCode": "0x000000000000002b",
+    "BriefDescription": "Speculative issue failures"
+  },
+  {
+    "EventName": "X100-speculative-issued-instructions",
+    "ConfigCode": "0x000000000000002d",
+    "BriefDescription": "Speculatively issued instructions"
+  },
+  {
+    "EventName": "X100-btb-mispredictions",
+    "ConfigCode": "0x0000000000000032",
+    "BriefDescription": "BTB branch target mispredictions"
+  },
+  {
+    "EventName": "X100-btb-predictions",
+    "ConfigCode": "0x0000000000000033",
+    "BriefDescription": "BTB predictions"
+  },
+  {
+    "EventName": "X100-integer-issued-instructions",
+    "ConfigCode": "0x0000000000000034",
+    "BriefDescription": "Integer instructions issued"
+  },
+  {
+    "EventName": "X100-load-store-issued-instructions",
+    "ConfigCode": "0x0000000000000035",
+    "BriefDescription": "Load/store instructions issued"
+  },
+  {
+    "EventName": "X100-vector-issued-instructions",
+    "ConfigCode": "0x0000000000000036",
+    "BriefDescription": "Vector instructions issued"
+  },
+  {
+    "EventName": "X100-csr-issued-instructions",
+    "ConfigCode": "0x0000000000000037",
+    "BriefDescription": "CSR instructions issued"
+  },
+  {
+    "EventName": "X100-interrupts-taken",
+    "ConfigCode": "0x000000000000003a",
+    "BriefDescription": "Interrupts taken"
+  },
+  {
+    "EventName": "X100-syscall-instructions",
+    "ConfigCode": "0x000000000000003c",
+    "BriefDescription": "System call instructions"
+  },
+  {
+    "EventName": "X100-offset-8m-indirect-branch-instructions",
+    "ConfigCode": "0x000000000000003d",
+    "BriefDescription": "Indirect branch instructions with offset over 8M"
+  },
+  {
+    "EventName": "X100-fp-issued-instructions",
+    "ConfigCode": "0x000000000000003f",
+    "BriefDescription": "Floating-point instructions issued"
+  }
+]

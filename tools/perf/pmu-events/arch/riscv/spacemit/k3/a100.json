@@ -1,0 +1,362 @@
+[
+  {
+    "EventName": "A100-conditional-branch-instructions",
+    "ConfigCode": "0x0100000000000001",
+    "BriefDescription": "Conditional branch instructions"
+  },
+  {
+    "EventName": "A100-conditional-branch-misses",
+    "ConfigCode": "0x0100000000000002",
+    "BriefDescription": "Conditional branch mispredictions"
+  },
+  {
+    "EventName": "A100-L1D-load-misses",
+    "ConfigCode": "0x0100000000000005",
+    "BriefDescription": "L1 data cache load misses"
+  },
+  {
+    "EventName": "A100-L1D-loads",
+    "ConfigCode": "0x0100000000000006",
+    "BriefDescription": "L1 data cache loads"
+  },
+  {
+    "EventName": "A100-L1D-store-misses",
+    "ConfigCode": "0x0100000000000009",
+    "BriefDescription": "L1 data cache store misses"
+  },
+  {
+    "EventName": "A100-L1D-stores",
+    "ConfigCode": "0x010000000000000a",
+    "BriefDescription": "L1 data cache stores"
+  },
+  {
+    "EventName": "A100-L1I-load-misses",
+    "ConfigCode": "0x010000000000000b",
+    "BriefDescription": "L1 instruction cache load misses"
+  },
+  {
+    "EventName": "A100-L1I-loads",
+    "ConfigCode": "0x010000000000000c",
+    "BriefDescription": "L1 instruction cache loads"
+  },
+  {
+    "EventName": "A100-L1I-prefetch-misses",
+    "ConfigCode": "0x010000000000000d",
+    "BriefDescription": "L1 instruction cache prefetch misses"
+  },
+  {
+    "EventName": "A100-L1I-prefetches",
+    "ConfigCode": "0x010000000000000e",
+    "BriefDescription": "L1 instruction cache prefetches"
+  },
+  {
+    "EventName": "A100-L1-TLB-load-misses",
+    "ConfigCode": "0x0100000000000015",
+    "BriefDescription": "L1 TLB load misses"
+  },
+  {
+    "EventName": "A100-DTLB-store-misses",
+    "ConfigCode": "0x0100000000000019",
+    "BriefDescription": "Data TLB store misses"
+  },
+  {
+    "EventName": "A100-ITLB-load-misses",
+    "ConfigCode": "0x010000000000001b",
+    "BriefDescription": "Instruction TLB load misses"
+  },
+  {
+    "EventName": "A100-cycles",
+    "ConfigCode": "0x010000000000001e",
+    "BriefDescription": "CPU cycles"
+  },
+  {
+    "EventName": "A100-instructions",
+    "ConfigCode": "0x010000000000001f",
+    "BriefDescription": "Retired instructions"
+  },
+  {
+    "EventName": "A100-cpu-m-cycles",
+    "ConfigCode": "0x0100000000000020",
+    "BriefDescription": "Cycles while executing in M-mode"
+  },
+  {
+    "EventName": "A100-cpu-s-cycles",
+    "ConfigCode": "0x0100000000000021",
+    "BriefDescription": "Cycles while executing in S-mode"
+  },
+  {
+    "EventName": "A100-cpu-u-cycles",
+    "ConfigCode": "0x0100000000000022",
+    "BriefDescription": "Cycles while executing in U-mode"
+  },
+  {
+    "EventName": "A100-integer-instructions",
+    "ConfigCode": "0x0100000000000024",
+    "BriefDescription": "Integer instructions"
+  },
+  {
+    "EventName": "A100-multiply-instructions",
+    "ConfigCode": "0x0100000000000025",
+    "BriefDescription": "Multiply instructions"
+  },
+  {
+    "EventName": "A100-divide-instructions",
+    "ConfigCode": "0x0100000000000026",
+    "BriefDescription": "Divide instructions"
+  },
+  {
+    "EventName": "A100-vector-divide-instructions",
+    "ConfigCode": "0x0100000000000027",
+    "BriefDescription": "Vector divide instructions"
+  },
+  {
+    "EventName": "A100-fp-divide-instructions",
+    "ConfigCode": "0x0100000000000028",
+    "BriefDescription": "Floating-point divide instructions"
+  },
+  {
+    "EventName": "A100-csr-access-instructions",
+    "ConfigCode": "0x0100000000000029",
+    "BriefDescription": "CSR access instructions"
+  },
+  {
+    "EventName": "A100-ecall-instructions",
+    "ConfigCode": "0x010000000000002a",
+    "BriefDescription": "ECALL instructions"
+  },
+  {
+    "EventName": "A100-fp-instructions",
+    "ConfigCode": "0x010000000000002b",
+    "BriefDescription": "Floating-point instructions"
+  },
+  {
+    "EventName": "A100-store-instructions",
+    "ConfigCode": "0x010000000000002c",
+    "BriefDescription": "Store instructions"
+  },
+  {
+    "EventName": "A100-load-instructions",
+    "ConfigCode": "0x010000000000002d",
+    "BriefDescription": "Load instructions"
+  },
+  {
+    "EventName": "A100-unaligned-store-instructions",
+    "ConfigCode": "0x010000000000002e",
+    "BriefDescription": "Unaligned store instructions"
+  },
+  {
+    "EventName": "A100-unaligned-load-instructions",
+    "ConfigCode": "0x010000000000002f",
+    "BriefDescription": "Unaligned load instructions"
+  },
+  {
+    "EventName": "A100-load-reserved-instructions",
+    "ConfigCode": "0x0100000000000030",
+    "BriefDescription": "Load-reserved instructions"
+  },
+  {
+    "EventName": "A100-store-conditional-instructions",
+    "ConfigCode": "0x0100000000000031",
+    "BriefDescription": "Store-conditional instructions"
+  },
+  {
+    "EventName": "A100-atomic-instructions",
+    "ConfigCode": "0x0100000000000033",
+    "BriefDescription": "Atomic instructions"
+  },
+  {
+    "EventName": "A100-fence-instructions",
+    "ConfigCode": "0x0100000000000034",
+    "BriefDescription": "Fence instructions"
+  },
+  {
+    "EventName": "A100-store-conditional-failed-instructions",
+    "ConfigCode": "0x0100000000000035",
+    "BriefDescription": "Failed store-conditional instructions"
+  },
+  {
+    "EventName": "A100-bus-fence-instructions",
+    "ConfigCode": "0x0100000000000036",
+    "BriefDescription": "Bus fence instructions"
+  },
+  {
+    "EventName": "A100-fp-load-instructions",
+    "ConfigCode": "0x0100000000000037",
+    "BriefDescription": "Floating-point load instructions"
+  },
+  {
+    "EventName": "A100-fp-store-instructions",
+    "ConfigCode": "0x0100000000000038",
+    "BriefDescription": "Floating-point store instructions"
+  },
+  {
+    "EventName": "A100-vector-load-instructions",
+    "ConfigCode": "0x0100000000000039",
+    "BriefDescription": "Vector load instructions"
+  },
+  {
+    "EventName": "A100-vector-store-instructions",
+    "ConfigCode": "0x010000000000003a",
+    "BriefDescription": "Vector store instructions"
+  },
+  {
+    "EventName": "A100-vector-instructions",
+    "ConfigCode": "0x010000000000003b",
+    "BriefDescription": "Vector instructions"
+  },
+  {
+    "EventName": "A100-branch-instructions",
+    "ConfigCode": "0x010000000000003c",
+    "BriefDescription": "Branch instructions"
+  },
+  {
+    "EventName": "A100-unconditional-branch-instructions",
+    "ConfigCode": "0x010000000000003d",
+    "BriefDescription": "Unconditional branch instructions"
+  },
+  {
+    "EventName": "A100-indirect-branch-instructions",
+    "ConfigCode": "0x010000000000003e",
+    "BriefDescription": "Indirect branch instructions"
+  },
+  {
+    "EventName": "A100-pipeline-flushes",
+    "ConfigCode": "0x010000000000003f",
+    "BriefDescription": "Pipeline flushes"
+  },
+  {
+    "EventName": "A100-interrupts",
+    "ConfigCode": "0x0100000000000040",
+    "BriefDescription": "Interrupts"
+  },
+  {
+    "EventName": "A100-exceptions",
+    "ConfigCode": "0x0100000000000041",
+    "BriefDescription": "Exceptions"
+  },
+  {
+    "EventName": "A100-indirect-branch-misses",
+    "ConfigCode": "0x0100000000000042",
+    "BriefDescription": "Indirect branch mispredictions"
+  },
+  {
+    "EventName": "A100-IFU-btb-misses",
+    "ConfigCode": "0x0100000000000043",
+    "BriefDescription": "Instruction fetch unit BTB misses"
+  },
+  {
+    "EventName": "A100-IFU-btb-accesses",
+    "ConfigCode": "0x0100000000000044",
+    "BriefDescription": "Instruction fetch unit BTB accesses"
+  },
+  {
+    "EventName": "A100-branch-mispredicted-instructions",
+    "ConfigCode": "0x0100000000000045",
+    "BriefDescription": "Branch mispredicted instructions"
+  },
+  {
+    "EventName": "A100-unconditional-branch-misses",
+    "ConfigCode": "0x0100000000000046",
+    "BriefDescription": "Unconditional branch mispredictions"
+  },
+  {
+    "EventName": "A100-taken-branch-misses",
+    "ConfigCode": "0x0100000000000047",
+    "BriefDescription": "Taken branch mispredictions"
+  },
+  {
+    "EventName": "A100-taken-conditional-branch-instructions",
+    "ConfigCode": "0x0100000000000048",
+    "BriefDescription": "Taken conditional branch instructions"
+  },
+  {
+    "EventName": "A100-taken-conditional-branch-misses",
+    "ConfigCode": "0x0100000000000049",
+    "BriefDescription": "Taken conditional branch mispredictions"
+  },
+  {
+    "EventName": "A100-long-jumps",
+    "ConfigCode": "0x010000000000004a",
+    "BriefDescription": "Long jumps"
+  },
+  {
+    "EventName": "A100-ecc-error-interrupts",
+    "ConfigCode": "0x010000000000004b",
+    "BriefDescription": "ECC error interrupts"
+  },
+  {
+    "EventName": "A100-async-interrupts",
+    "ConfigCode": "0x010000000000004c",
+    "BriefDescription": "Asynchronous interrupts"
+  },
+  {
+    "EventName": "A100-issued-instructions",
+    "ConfigCode": "0x010000000000004d",
+    "BriefDescription": "Issued instructions"
+  },
+  {
+    "EventName": "A100-L2-TLB-misses",
+    "ConfigCode": "0x01000000000000a3",
+    "BriefDescription": "L2 TLB misses"
+  },
+  {
+    "EventName": "A100-L1D-accesses",
+    "ConfigCode": "0x01000000000000aa",
+    "BriefDescription": "L1 data cache accesses"
+  },
+  {
+    "EventName": "A100-L1D-misses",
+    "ConfigCode": "0x01000000000000ab",
+    "BriefDescription": "L1 data cache misses"
+  },
+  {
+    "EventName": "A100-L1D-evict-to-L2",
+    "ConfigCode": "0x01000000000000ac",
+    "BriefDescription": "L1 data cache evictions to L2"
+  },
+  {
+    "EventName": "A100-L1D-load-no-alloc",
+    "ConfigCode": "0x01000000000000ad",
+    "BriefDescription": "L1 data cache load no-allocate"
+  },
+  {
+    "EventName": "A100-L1D-prefetch-access",
+    "ConfigCode": "0x01000000000000ae",
+    "BriefDescription": "L1 data cache prefetch access"
+  },
+  {
+    "EventName": "A100-L1D-prefetch-hits",
+    "ConfigCode": "0x01000000000000af",
+    "BriefDescription": "L1 data cache prefetch hits"
+  },
+  {
+    "EventName": "A100-L2-cache-accesses",
+    "ConfigCode": "0x01000000000000b8",
+    "BriefDescription": "L2 cache accesses"
+  },
+  {
+    "EventName": "A100-L2-cache-misses",
+    "ConfigCode": "0x01000000000000b9",
+    "BriefDescription": "L2 cache misses"
+  },
+  {
+    "EventName": "A100-L2-load-cycles",
+    "ConfigCode": "0x01000000000000ba",
+    "BriefDescription": "L2 cache load cycles"
+  },
+  {
+    "EventName": "A100-L2-load-stall-cycles",
+    "ConfigCode": "0x01000000000000bb",
+    "BriefDescription": "L2 cache load stall cycles"
+  },
+  {
+    "EventName": "A100-L2-store-accesses",
+    "ConfigCode": "0x01000000000000bc",
+    "BriefDescription": "L2 cache store accesses"
+  },
+  {
+    "EventName": "A100-L2-store-stalls",
+    "ConfigCode": "0x01000000000000bd",
+    "BriefDescription": "L2 cache store stalls"
+  }
+]
