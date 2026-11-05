@@ -155,7 +155,6 @@ struct ccic_async_connection {
 	struct v4l2_async_connection asc;
 	unsigned int endpoint_id;
 	unsigned int lane_num;
-	unsigned int mipi_m_bps;
 	bool dt_filter_en;
 	u32 dt_filter0;
 };

@@ -60,6 +60,7 @@ struct ccic_vnode {
 	int src_sel;
 	int lane_num;
 	int mipi_m_bps;
+	unsigned int parm_mipi_m_bps; /* set by VIDIOC_S_PARM, 0 if unset */
 	int csi_src; /*csi1 can select dphy0 or dphy1, csi2 can select dphy2 or dphy3 (only for larkM) */
 	int ccic_mode;
 	int ch_mode;
