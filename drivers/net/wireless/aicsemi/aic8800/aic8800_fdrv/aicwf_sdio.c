@@ -1071,12 +1071,12 @@ static int aicwf_sdio_suspend(struct device *dev)
 
 	sdio_flags = sdio_get_host_pm_caps(sdiodev->func);
 	if (!(sdio_flags & MMC_PM_KEEP_POWER)) {
-		return -EINVAL;
+		ret = -EINVAL;
+		goto rollback;
 	}
 	ret = sdio_set_host_pm_flags(sdiodev->func, MMC_PM_KEEP_POWER);
-	if (ret) {
-		return ret;
-	}
+	if (ret)
+		goto rollback;
 
 #ifdef CONFIG_TEMP_CONTROL
 	del_timer_sync(&sdiodev->tp_ctrl_timer);
@@ -1116,6 +1116,8 @@ static int aicwf_sdio_suspend(struct device *dev)
     #else
     #if defined(CONFIG_SDIO_PWRCTRL)
     aicwf_sdio_pwr_stctl(sdiodev, SDIO_SLEEP_ST);
+	/* sleep_allow() may have re-armed it on the busy branch */
+	aicwf_sdio_pwrctl_timer(sdiodev, 0);
     #endif
     #endif
 #ifdef CONFIG_GPIO_WAKEUP
@@ -1155,7 +1157,8 @@ static int aicwf_sdio_suspend(struct device *dev)
             }
         }
 
-        return -EBUSY;
+	ret = -EBUSY;
+	goto rollback;
     }
 #endif
 
@@ -1164,6 +1167,15 @@ static int aicwf_sdio_suspend(struct device *dev)
 	sdio_dbg("%s exit\n", __func__);
 
 	return 0;
+
+rollback:
+	/* PM core skips .resume() on failure, so undo the detach here */
+	list_for_each_entry_safe(rwnx_vif, tmp, &sdiodev->rwnx_hw->vifs, list) {
+		if (rwnx_vif->ndev)
+			netif_device_attach(rwnx_vif->ndev);
+	}
+
+	return ret;
 }
 
 static int aicwf_sdio_resume(struct device *dev)
@@ -2843,6 +2855,10 @@ static int aicwf_sdio_pwrctl_thread(void *data)
 			if (sdiodev->bus_if->state == BUS_DOWN_ST)
 				continue;
 
+			/* the timer may have fired before suspend disarmed it */
+			if (atomic_read(&sdiodev->is_bus_suspend))
+				continue;
+
             rwnx_wakeup_lock(sdiodev->rwnx_hw->ws_pwrctrl);
             
 			if ((int)(atomic_read(&sdiodev->tx_priv->tx_pktcnt) <= 0) && (sdiodev->tx_priv->cmd_txstate == false) && \
@@ -2957,6 +2973,7 @@ void aicwf_sdio_hal_irqhandler(struct sdio_func *func)
     		sdio_err("ret=%d, intstatus=%x\r\n", ret, intstatus);
 		ret = aicwf_sdio_readb(sdiodev, sdiodev->sdio_reg.block_cnt_reg, &intstatus);
 		if (!ret) {
+			rwnx_wakeup_unlock(sdiodev->rwnx_hw->ws_irqrx);
 			return;
 		}
     	}
@@ -2993,6 +3010,7 @@ void aicwf_sdio_hal_irqhandler(struct sdio_func *func)
                 break;
             }
             sdio_err("ret=%d, intstatus=%x\r\n",ret, intstatus);
+			rwnx_wakeup_unlock(sdiodev->rwnx_hw->ws_irqrx);
             return;
         } while (1);
         if (intstatus & SDIO_OTHER_INTERRUPT) {
@@ -3061,15 +3079,15 @@ void aicwf_sdio_pwrctl_timer(struct aic_sdio_dev *sdiodev, uint duration)
 	if (sdiodev->bus_if->state == BUS_DOWN_ST && duration)
 		return;
 
-	spin_lock_bh(&sdiodev->pwrctl_lock);
 	if (!duration) {
-		if (timer_pending(&sdiodev->timer))
-			del_timer_sync(&sdiodev->timer);
-	} else {
-		sdiodev->active_duration = duration;
-		timeout = msecs_to_jiffies(sdiodev->active_duration);
-		mod_timer(&sdiodev->timer, jiffies + timeout);
+		del_timer_sync(&sdiodev->timer);
+		return;
 	}
+
+	spin_lock_bh(&sdiodev->pwrctl_lock);
+	sdiodev->active_duration = duration;
+	timeout = msecs_to_jiffies(sdiodev->active_duration);
+	mod_timer(&sdiodev->timer, jiffies + timeout);
 	spin_unlock_bh(&sdiodev->pwrctl_lock);
 }
 #endif
