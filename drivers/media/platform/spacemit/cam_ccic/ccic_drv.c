@@ -317,22 +317,17 @@ static int ccic_async_bound(struct v4l2_async_notifier *notifier,
 			 ret);
 
 	mutex_lock(&ccic_dev->sensor_lock);
-	if (conn->lane_num)
-		ccic_dev->default_lane_num = conn->lane_num;
-	if (conn->mipi_m_bps)
-		ccic_dev->default_mipi_m_bps = conn->mipi_m_bps;
-	ccic_dev->default_dt_filter_en = conn->dt_filter_en;
-	ccic_dev->default_dt_filter0 = conn->dt_filter0;
 	ccic_dev->sensor_sd = subdev;
-	lane_num = ccic_dev->default_lane_num;
-	mipi_m_bps = ccic_dev->default_mipi_m_bps;
+	ccic_dev->sensor_conn = conn;
+	lane_num = conn->lane_num;
+	mipi_m_bps = conn->mipi_m_bps;
 	mutex_unlock(&ccic_dev->sensor_lock);
 
 	dev_info(ccic_dev->dev,
 		 "bound sensor subdev %s endpoint %u lanes %u mipi_mbps %u\n",
 		 subdev->name, conn->endpoint_id, lane_num, mipi_m_bps);
 	if (conn->dt_filter_en)
-		dev_info(ccic_dev->dev, "default CSI-2 DT filter: 0x%02x\n",
+		dev_info(ccic_dev->dev, "CSI-2 DT filter: 0x%02x\n",
 			 conn->dt_filter0);
 
 	return 0;
@@ -348,8 +343,7 @@ static void ccic_async_unbind(struct v4l2_async_notifier *notifier,
 	mutex_lock(&ccic_dev->sensor_lock);
 	if (ccic_dev->sensor_sd == subdev) {
 		ccic_dev->sensor_sd = NULL;
-		ccic_dev->default_dt_filter_en = false;
-		ccic_dev->default_dt_filter0 = 0;
+		ccic_dev->sensor_conn = NULL;
 	}
 	mutex_unlock(&ccic_dev->sensor_lock);
 	mutex_unlock(&ccic_dev->sensor_stream_lock);

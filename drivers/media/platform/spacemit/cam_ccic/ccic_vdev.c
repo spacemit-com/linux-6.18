@@ -635,22 +635,29 @@ static int cvdev_config_default_path(struct ccic_vnode *sc_vnode)
 {
 	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
 	struct ccic_path_default path;
+	struct ccic_async_connection *conn;
 	unsigned int csi_id = ccic_dev->index;
 	unsigned int path_id = sc_vnode->idx % PATH_NUM_PER_DEV;
 	struct v4l2_subdev *sensor_sd;
-	unsigned int default_lane_num;
-	unsigned int default_mipi_m_bps;
-	unsigned int lane_num;
+	unsigned int lane_num = 0;
 	unsigned int mipi_m_bps;
+	bool dt_filter_en = false;
+	u32 dt_filter0 = 0;
 
 	if (csi_id >= CCIC_CSI_DEV_MAX)
 		return -EINVAL;
 
 	mutex_lock(&ccic_dev->sensor_lock);
 	sensor_sd = ccic_dev->sensor_sd;
-	default_lane_num = ccic_dev->default_lane_num;
-	default_mipi_m_bps = ccic_dev->default_mipi_m_bps;
+	conn = ccic_dev->sensor_conn;
 	mipi_m_bps = cvdev_sensor_link_freq_mbps(sensor_sd);
+	if (conn) {
+		lane_num = conn->lane_num;
+		if (!mipi_m_bps)
+			mipi_m_bps = conn->mipi_m_bps;
+		dt_filter_en = conn->dt_filter_en;
+		dt_filter0 = conn->dt_filter0;
+	}
 	mutex_unlock(&ccic_dev->sensor_lock);
 
 	if (!sensor_sd) {
@@ -659,19 +666,19 @@ static int cvdev_config_default_path(struct ccic_vnode *sc_vnode)
 		return -ENODEV;
 	}
 
-	lane_num = default_lane_num ?: sc_vnode->lane_num;
+	lane_num = conn->lane_num ?: sc_vnode->lane_num;
 	if (!lane_num)
 		lane_num = 2;
 	if (!mipi_m_bps)
-		mipi_m_bps = default_mipi_m_bps ?: sc_vnode->mipi_m_bps;
+		mipi_m_bps = sc_vnode->mipi_m_bps;
 	if (!mipi_m_bps)
 		mipi_m_bps = 914;
 
 	path = ccic_path_defaults[csi_id][path_id];
-	if (ccic_dev->default_dt_filter_en) {
+	if (dt_filter_en) {
 		path.dt_filter_en = 1;
 		path.dt_filter0_en = 1;
-		path.dt_filter0 = ccic_dev->default_dt_filter0;
+		path.dt_filter0 = dt_filter0;
 		path.dt_filter1_en = 0;
 		path.dt_filter1 = 0;
 	}
