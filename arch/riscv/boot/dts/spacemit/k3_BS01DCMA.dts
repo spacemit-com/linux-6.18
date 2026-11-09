@@ -247,7 +247,16 @@
 &qspi {
 	pinctrl-names = "default";
 	pinctrl-0 = <&qspi_cfg &qspi_cs0_cfg>;
-	status = "disabled";
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <26500000>;
+		m25p,fast-read;
+		broken-flash-reset;
+		status = "okay";
+	};
 };
 
 &usb3_porta_u2phy {
