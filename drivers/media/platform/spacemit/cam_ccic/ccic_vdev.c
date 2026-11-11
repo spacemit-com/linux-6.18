@@ -5,6 +5,7 @@
  * Copyright (C) 2025 Spacemit Ltd.
  */
 #include <media/v4l2-dev.h>
+#include <media/v4l2-common.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/media-device.h>
@@ -609,69 +610,124 @@ static int cvdev_config_path(struct ccic_vnode *sc_vnode,
 	return 0;
 }
 
-static unsigned int cvdev_sensor_link_freq_mbps(struct v4l2_subdev *sensor_sd)
+/*
+ * Map a raw Bayer media-bus code to its sample width, for the
+ * V4L2_CID_PIXEL_RATE fallback mul in v4l2_get_link_freq() below.
+ * Returns 0 for anything else, which simply disables that fallback.
+ */
+static unsigned int cvdev_mbus_code_bpp(u32 code)
 {
-	struct v4l2_ctrl *link_freq;
+	switch (code) {
+	case MEDIA_BUS_FMT_SBGGR8_1X8:
+	case MEDIA_BUS_FMT_SGBRG8_1X8:
+	case MEDIA_BUS_FMT_SGRBG8_1X8:
+	case MEDIA_BUS_FMT_SRGGB8_1X8:
+		return 8;
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return 10;
+	case MEDIA_BUS_FMT_SBGGR12_1X12:
+	case MEDIA_BUS_FMT_SGBRG12_1X12:
+	case MEDIA_BUS_FMT_SGRBG12_1X12:
+	case MEDIA_BUS_FMT_SRGGB12_1X12:
+		return 12;
+	default:
+		return 0;
+	}
+}
+
+/* sensor_lock must be held so that the sensor cannot be unbound */
+static int cvdev_sensor_link_freq_mbps(struct v4l2_subdev *sensor_sd,
+				       struct fwnode_handle *sensor_ep,
+				       unsigned int lanes,
+				       unsigned int *mipi_m_bps)
+{
+	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	unsigned int bpp = 0;
 	s64 freq;
+	int pad;
 
-	if (!sensor_sd || !sensor_sd->ctrl_handler)
-		return 0;
+	pad = media_entity_get_fwnode_pad(&sensor_sd->entity, sensor_ep,
+					  MEDIA_PAD_FL_SOURCE);
+	if (pad < 0)
+		return pad;
 
-	link_freq = v4l2_ctrl_find(sensor_sd->ctrl_handler, V4L2_CID_LINK_FREQ);
-	if (!link_freq || !link_freq->qmenu_int)
-		return 0;
-	if (link_freq->cur.val < link_freq->minimum ||
-	    link_freq->cur.val > link_freq->maximum)
-		return 0;
+	/*
+	 * bpp only matters for the V4L2_CID_PIXEL_RATE fallback below; use
+	 * the sensor's own active media-bus format, not the CCIC capture
+	 * memory format, which can differ (e.g. a sensor sending RAW10
+	 * while the capture path stores 8-bit memory format).
+	 */
+	fmt.pad = pad;
+	if (!v4l2_subdev_call(sensor_sd, pad, get_fmt, NULL, &fmt))
+		bpp = cvdev_mbus_code_bpp(fmt.format.code);
 
-	freq = link_freq->qmenu_int[link_freq->cur.val];
-	if (freq <= 0)
-		return 0;
+	/* D-PHY is DDR: link_freq = pixel_rate * bpp / (2 * lanes) */
+	freq = v4l2_get_link_freq(&sensor_sd->entity.pads[pad], bpp,
+				  2 * lanes);
+	if (freq < 0)
+		return freq;
 
-	return DIV_ROUND_UP_ULL(freq * 2, MHZ);
+	*mipi_m_bps = DIV_ROUND_UP_ULL(freq * 2, MHZ);
+	return 0;
 }
 
 static int cvdev_config_default_path(struct ccic_vnode *sc_vnode)
 {
 	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
 	struct ccic_path_default path;
+	struct ccic_async_connection *conn;
 	unsigned int csi_id = ccic_dev->index;
 	unsigned int path_id = sc_vnode->idx % PATH_NUM_PER_DEV;
-	struct v4l2_subdev *sensor_sd;
-	unsigned int default_lane_num;
-	unsigned int default_mipi_m_bps;
 	unsigned int lane_num;
-	unsigned int mipi_m_bps;
+	unsigned int mipi_m_bps = 0;
+	bool dt_filter_en;
+	u32 dt_filter0;
+	int ret;
 
 	if (csi_id >= CCIC_CSI_DEV_MAX)
 		return -EINVAL;
 
 	mutex_lock(&ccic_dev->sensor_lock);
-	sensor_sd = ccic_dev->sensor_sd;
-	default_lane_num = ccic_dev->default_lane_num;
-	default_mipi_m_bps = ccic_dev->default_mipi_m_bps;
-	mipi_m_bps = cvdev_sensor_link_freq_mbps(sensor_sd);
-	mutex_unlock(&ccic_dev->sensor_lock);
-
-	if (!sensor_sd) {
+	conn = ccic_dev->sensor_conn;
+	if (!ccic_dev->sensor_sd || !conn) {
+		mutex_unlock(&ccic_dev->sensor_lock);
 		dev_dbg(ccic_dev->dev, "%s(%s) no bound sensor subdev\n",
 			__func__, sc_vnode->name);
 		return -ENODEV;
 	}
 
-	lane_num = default_lane_num ?: sc_vnode->lane_num;
+	lane_num = conn->lane_num ?: sc_vnode->lane_num;
 	if (!lane_num)
 		lane_num = 2;
-	if (!mipi_m_bps)
-		mipi_m_bps = default_mipi_m_bps ?: sc_vnode->mipi_m_bps;
-	if (!mipi_m_bps)
-		mipi_m_bps = 914;
+	dt_filter_en = conn->dt_filter_en;
+	dt_filter0 = conn->dt_filter0;
+	ret = cvdev_sensor_link_freq_mbps(ccic_dev->sensor_sd,
+					  conn->asc.match.fwnode,
+					  lane_num, &mipi_m_bps);
+	mutex_unlock(&ccic_dev->sensor_lock);
+
+	if (ret) {
+		/* fall back to the rate the application set via S_PARM */
+		mipi_m_bps = sc_vnode->parm_mipi_m_bps;
+		if (!mipi_m_bps) {
+			dev_err(ccic_dev->dev,
+				"%s(%s) cannot get the sensor link frequency: %d\n",
+				__func__, sc_vnode->name, ret);
+			return ret;
+		}
+		dev_dbg(ccic_dev->dev,
+			"%s(%s) no sensor link frequency, use S_PARM %u Mbps\n",
+			__func__, sc_vnode->name, mipi_m_bps);
+	}
 
 	path = ccic_path_defaults[csi_id][path_id];
-	if (ccic_dev->default_dt_filter_en) {
+	if (dt_filter_en) {
 		path.dt_filter_en = 1;
 		path.dt_filter0_en = 1;
-		path.dt_filter0 = ccic_dev->default_dt_filter0;
+		path.dt_filter0 = dt_filter0;
 		path.dt_filter1_en = 0;
 		path.dt_filter1 = 0;
 	}
@@ -1539,6 +1595,7 @@ static int cvdev_vidioc_s_parm(struct file *file, void *fh, struct v4l2_streampa
 					out_path_param->phy_param.mipi_mbps);
 	if (ret)
 		goto out_unlock;
+	sc_vnode->parm_mipi_m_bps = out_path_param->phy_param.mipi_mbps;
 	dev_info(dev,
 			"%s mode %u dt_en %u vc %u filter0_en %u filter0 %u filter1_en %u filter1 %u lanes %u mipi_bps %u\n",
 			sc_vnode->name, out_path_param->mode_param.mode, out_path_param->mode_param.dt_filter_en,
@@ -1648,6 +1705,7 @@ static void __cvdev_close(struct ccic_vnode *sc_vnode)
 	vb2_queue_release(&sc_vnode->buf_queue);
 	sc_vnode->buf_queue.owner = NULL;
 	sc_vnode->is_streaming = 0;
+	sc_vnode->parm_mipi_m_bps = 0;
 	mutex_unlock(&sc_vnode->mlock);
 	reinit_completion(&sc_vnode->flush_complete);
 	sc_vnode->wait_done_flush = 0;

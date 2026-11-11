@@ -306,8 +306,6 @@ static int ccic_async_bound(struct v4l2_async_notifier *notifier,
 	struct ccic_async_connection *conn =
 		container_of(asc, struct ccic_async_connection, asc);
 	int ret;
-	unsigned int lane_num;
-	unsigned int mipi_m_bps;
 
 	ret = v4l2_ctrl_add_handler(&ccic_dev->ctrl_handler,
 				    subdev->ctrl_handler, NULL, true);
@@ -317,22 +315,15 @@ static int ccic_async_bound(struct v4l2_async_notifier *notifier,
 			 ret);
 
 	mutex_lock(&ccic_dev->sensor_lock);
-	if (conn->lane_num)
-		ccic_dev->default_lane_num = conn->lane_num;
-	if (conn->mipi_m_bps)
-		ccic_dev->default_mipi_m_bps = conn->mipi_m_bps;
-	ccic_dev->default_dt_filter_en = conn->dt_filter_en;
-	ccic_dev->default_dt_filter0 = conn->dt_filter0;
 	ccic_dev->sensor_sd = subdev;
-	lane_num = ccic_dev->default_lane_num;
-	mipi_m_bps = ccic_dev->default_mipi_m_bps;
+	ccic_dev->sensor_conn = conn;
 	mutex_unlock(&ccic_dev->sensor_lock);
 
 	dev_info(ccic_dev->dev,
-		 "bound sensor subdev %s endpoint %u lanes %u mipi_mbps %u\n",
-		 subdev->name, conn->endpoint_id, lane_num, mipi_m_bps);
+		 "bound sensor subdev %s endpoint %u lanes %u\n",
+		 subdev->name, conn->endpoint_id, conn->lane_num);
 	if (conn->dt_filter_en)
-		dev_info(ccic_dev->dev, "default CSI-2 DT filter: 0x%02x\n",
+		dev_info(ccic_dev->dev, "CSI-2 DT filter: 0x%02x\n",
 			 conn->dt_filter0);
 
 	return 0;
@@ -348,8 +339,7 @@ static void ccic_async_unbind(struct v4l2_async_notifier *notifier,
 	mutex_lock(&ccic_dev->sensor_lock);
 	if (ccic_dev->sensor_sd == subdev) {
 		ccic_dev->sensor_sd = NULL;
-		ccic_dev->default_dt_filter_en = false;
-		ccic_dev->default_dt_filter0 = 0;
+		ccic_dev->sensor_conn = NULL;
 	}
 	mutex_unlock(&ccic_dev->sensor_lock);
 	mutex_unlock(&ccic_dev->sensor_stream_lock);
@@ -376,7 +366,6 @@ static int ccic_async_register(struct ccic_dev *ccic_dev)
 		struct v4l2_fwnode_endpoint vep = { 0 };
 		unsigned int endpoint_id = 0;
 		unsigned int lane_num = 0;
-		unsigned int mipi_m_bps = 0;
 
 		memset(&vep, 0, sizeof(vep));
 		ret = v4l2_fwnode_endpoint_parse(ep, &vep);
@@ -386,13 +375,9 @@ static int ccic_async_register(struct ccic_dev *ccic_dev)
 		} else {
 			endpoint_id = vep.base.id;
 			lane_num = vep.bus.mipi_csi2.num_data_lanes;
-			if (vep.nr_of_link_frequencies && vep.link_frequencies[0])
-				mipi_m_bps =
-					DIV_ROUND_UP_ULL(vep.link_frequencies[0] * 2,
-							 MHZ);
 			dev_info(ccic_dev->dev,
-				 "found endpoint id %u lanes %u mipi_mbps %u\n",
-				 endpoint_id, lane_num, mipi_m_bps);
+				 "found endpoint id %u lanes %u\n",
+				 endpoint_id, lane_num);
 		}
 		v4l2_fwnode_endpoint_free(&vep);
 
@@ -411,33 +396,17 @@ static int ccic_async_register(struct ccic_dev *ccic_dev)
 		if (remote_dev)
 			fwnode_handle_put(remote_dev);
 
-		memset(&vep, 0, sizeof(vep));
-		ret = v4l2_fwnode_endpoint_parse(ep, &vep);
-		if (!ret) {
-			if (vep.bus.mipi_csi2.num_data_lanes)
-				lane_num = vep.bus.mipi_csi2.num_data_lanes;
-			if (vep.nr_of_link_frequencies && vep.link_frequencies[0])
-				mipi_m_bps =
-					DIV_ROUND_UP_ULL(vep.link_frequencies[0] * 2,
-							 MHZ);
-			dev_info(ccic_dev->dev,
-				 "active endpoint csi lanes %u mipi_mbps %u\n",
-				 lane_num, mipi_m_bps);
-		}
-		v4l2_fwnode_endpoint_free(&vep);
-
+		/*
+		 * The link frequency is not taken from DT: it is queried from
+		 * the sensor (V4L2_CID_LINK_FREQ) when the path is configured.
+		 */
 		memset(&vep, 0, sizeof(vep));
 		ret = v4l2_fwnode_endpoint_parse(remote_ep, &vep);
 		if (!ret) {
 			if (vep.bus.mipi_csi2.num_data_lanes)
 				lane_num = vep.bus.mipi_csi2.num_data_lanes;
-			if (vep.nr_of_link_frequencies && vep.link_frequencies[0])
-				mipi_m_bps =
-					DIV_ROUND_UP_ULL(vep.link_frequencies[0] * 2,
-							 MHZ);
 			dev_info(ccic_dev->dev,
-				 "remote default csi lanes %u mipi_mbps %u\n",
-				 lane_num, mipi_m_bps);
+				 "remote default csi lanes %u\n", lane_num);
 		}
 		v4l2_fwnode_endpoint_free(&vep);
 
@@ -451,7 +420,6 @@ static int ccic_async_register(struct ccic_dev *ccic_dev)
 		}
 		asc->endpoint_id = endpoint_id;
 		asc->lane_num = lane_num;
-		asc->mipi_m_bps = mipi_m_bps;
 
 		if (fwnode_property_present(ep, "spacemit,dt-filter")) {
 			ret = fwnode_property_read_u32(ep, "spacemit,dt-filter",

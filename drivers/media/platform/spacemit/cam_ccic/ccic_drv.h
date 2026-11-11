@@ -155,7 +155,6 @@ struct ccic_async_connection {
 	struct v4l2_async_connection asc;
 	unsigned int endpoint_id;
 	unsigned int lane_num;
-	unsigned int mipi_m_bps;
 	bool dt_filter_en;
 	u32 dt_filter0;
 };
@@ -189,16 +188,13 @@ struct ccic_dev {
 	struct csiphy_device *csiphy;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
-	struct mutex sensor_lock; /* protects sensor_sd and default CSI params */
+	struct mutex sensor_lock; /* protects sensor_sd and sensor_conn */
 	struct v4l2_subdev *sensor_sd;
+	struct ccic_async_connection *sensor_conn;
 	struct mutex sensor_stream_lock;
 	unsigned int sensor_stream_count;
 	struct v4l2_ctrl_handler ctrl_handler;
 	bool notifier_registered;
-	unsigned int default_lane_num;
-	unsigned int default_mipi_m_bps;
-	bool default_dt_filter_en;
-	unsigned int default_dt_filter0;
 	void *vnode;
 	void *path_vnode[PATH_NUM_PER_DEV];
 
