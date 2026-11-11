@@ -17,5 +17,8 @@ lib-$(CONFIG_MMU)	+= uaccess.o
 lib-$(CONFIG_64BIT)	+= tishift.o
 lib-$(CONFIG_RISCV_ISA_ZICBOZ)	+= clear_page.o
 obj-$(CONFIG_FUNCTION_ERROR_INJECTION) += error-inject.o
-lib-$(CONFIG_RISCV_ISA_V)	+= xor.o
+ifeq ($(CONFIG_RISCV_ERRATA_SPACEMIT_VSTORE),y)
+xor_suffix := -k3
+endif
+lib-$(CONFIG_RISCV_ISA_V)	+= xor$(xor_suffix).o
 lib-$(CONFIG_RISCV_ISA_V)	+= riscv_v_helpers.o
