@@ -153,4 +153,12 @@ config ERRATA_THEAD_GHOSTWRITE
 
 	  If you don't know what to do here, say "Y".
 
+config RISCV_ERRATA_SPACEMIT_VSTORE
+	bool "Apply SpacemiT K3 vector store workaround"
+	depends on SOC_SPACEMIT_K3 && RISCV_ISA_V
+	default y
+	help
+	  Build the K3-safe variants of the vector helpers.  Say "N" to use
+	  the generic upstream implementations instead.
+
 endmenu # "CPU errata selection"
