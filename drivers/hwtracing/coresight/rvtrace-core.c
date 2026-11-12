@@ -8,6 +8,8 @@
 #include <linux/percpu.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
+#include <linux/acpi.h>
+#include <linux/kstrtox.h>
 #include <linux/rvtrace.h>
 
 int rvtrace_poll_bit(struct rvtrace_component *comp, int offset,
@@ -98,14 +100,53 @@ static void rvtrace_component_id_smp_call(void *info)
 	comp->id.version = rvtrace_component_mkversion(major, minor);
 }
 
+#ifdef CONFIG_ACPI
+
+#include <acpi/processor.h>
+
+static int rvtrace_acpi_get_cpu_id(struct acpi_device *adev)
+{
+	const char *uid_str;
+	u32 acpi_id;
+	int ret;
+
+	uid_str = acpi_device_uid(adev);
+	if (!uid_str)
+		return -EINVAL;
+
+	ret = kstrtou32(uid_str, 0, &acpi_id);
+	if (ret)
+		return ret;
+
+	return acpi_get_cpuid(adev->handle, ACPI_TYPE_DEVICE, acpi_id);
+}
+
+#else
+
+static int rvtrace_acpi_get_cpu_id(struct acpi_device *adev)
+{
+	return -ENODEV;
+}
+
+#endif
+
+static int rvtrace_fwnode_get_cpu_id(struct fwnode_handle *fwnode)
+{
+	if (is_of_node(fwnode))
+		return of_cpu_node_to_id(to_of_node(fwnode));
+	else if (is_acpi_device_node(fwnode))
+		return rvtrace_acpi_get_cpu_id(to_acpi_device_node(fwnode));
+	return -EINVAL;
+}
+
 struct rvtrace_component *rvtrace_register_component(struct platform_device *pdev)
 {
 	int ret;
+	int i;
 	void __iomem *base;
 	struct device *dev = &pdev->dev;
 	struct rvtrace_component *comp;
 	struct resource *res;
-	struct device_node *node;
 	struct component_arg arg = { };
 
 	comp = devm_kzalloc(dev, sizeof(*comp), GFP_KERNEL);
@@ -123,20 +164,24 @@ struct rvtrace_component *rvtrace_register_component(struct platform_device *pde
 	comp->base = base;
 
 	comp->cpu = -1;
-	int i;
 	for (i = 0; ; i++) {
-		node = of_parse_phandle(dev->of_node, "cpus", i);
-		if (!node)
+		struct fwnode_reference_args args;
+		int cpu;
+
+		ret = fwnode_property_get_reference_args(dev_fwnode(dev), "cpus",
+							NULL, 0, i, &args);
+		if (ret)
 			break;
-		ret = of_cpu_node_to_id(node);
-		of_node_put(node);
-		if (ret < 0) {
-			dev_err(dev, "failed to get CPU id for %pOF\n", node);
+
+		cpu = rvtrace_fwnode_get_cpu_id(args.fwnode);
+		fwnode_handle_put(args.fwnode);
+		if (cpu < 0) {
+			dev_err(dev, "failed to get CPU id from 'cpus' property\n");
 			ret = -EINVAL;
 			goto err_out;
 		}
-		if (cpu_online(ret)) {
-			comp->cpu = ret;
+		if (cpu_online(cpu)) {
+			comp->cpu = cpu;
 			break;
 		}
 	}
