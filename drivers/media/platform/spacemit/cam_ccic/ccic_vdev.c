@@ -1203,12 +1203,15 @@ static int cvdev_vidioc_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 		return -EINVAL;
 
 	if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-		if (b->memory != V4L2_MEMORY_MMAP)
+		if (b->memory == V4L2_MEMORY_MMAP)
+			plane.m.mem_offset = b->m.offset;
+		else if (b->memory == V4L2_MEMORY_DMABUF)
+			plane.m.fd = b->m.fd;
+		else
 			return -EINVAL;
 		plane.bytesused = b->bytesused;
 		plane.length = b->length;
 		plane.data_offset = 0;
-		plane.m.mem_offset = b->m.offset;
 		b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		b->length = 1;
 		b->m.planes = &plane;
@@ -1318,11 +1321,14 @@ static int cvdev_vidioc_prepare_buf(struct file *file, void *fh, struct v4l2_buf
 	int ret = 0;
 
 	if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-		if (b->memory != V4L2_MEMORY_MMAP)
+		if (b->memory == V4L2_MEMORY_MMAP)
+			plane.m.mem_offset = b->m.offset;
+		else if (b->memory == V4L2_MEMORY_DMABUF)
+			plane.m.fd = b->m.fd;
+		else
 			return -EINVAL;
 		plane.bytesused = b->bytesused;
 		plane.length = b->length;
-		plane.m.mem_offset = b->m.offset;
 		b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		b->length = 1;
 		b->m.planes = &plane;
@@ -1378,8 +1384,14 @@ static int cvdev_vidioc_querycap(struct file *file, void *fh, struct v4l2_capabi
 	struct ccic_vnode *sc_vnode = container_of(vnode, struct ccic_vnode, vnode);
 
 	strncpy(cap->driver, sc_vnode->name, 16);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Also report single-plane capture for single-plane V4L2 applications */
+	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#else
 	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
 	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#endif
 	return 0;
 }
 
@@ -1852,7 +1864,12 @@ struct ccic_vnode* cvdev_create_vnode(const char *name,
 	sc_vnode->vnode.fops = &ccic_file_operations;
 	sc_vnode->vnode.ioctl_ops = &ccic_v4l2_ioctl_ops;
 	sc_vnode->vnode.release = cvdev_release;
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Also report single-plane capture for single-plane V4L2 applications */
+	sc_vnode->vnode.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#else
 	sc_vnode->vnode.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#endif
 	sc_vnode->vnode.v4l2_dev = v4l2_dev;
 	sc_vnode->vnode.ctrl_handler = &ccic_dev->ctrl_handler;
 	set_bit(V4L2_FL_USES_V4L2_FH, &sc_vnode->vnode.flags);
