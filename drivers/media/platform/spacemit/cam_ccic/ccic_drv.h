@@ -189,6 +189,13 @@ struct ccic_dev {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct mutex sensor_lock; /* protects sensor_sd and sensor_conn */
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor struct: CSI2 PHY error ratelimit kept per CCIC,
+	 * so an error storm on one CCIC cannot mask another CCIC's interrupts.
+	 */
+	struct ratelimit_state ipe_error_rs;
+#endif
 	struct v4l2_subdev *sensor_sd;
 	struct ccic_async_connection *sensor_conn;
 	struct mutex sensor_stream_lock;

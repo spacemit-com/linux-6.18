@@ -584,9 +584,18 @@ EXPORT_SYMBOL(ccic_ctrl_get);
 static void ipe_error_irq_handler(struct ccic_dev *ccic, u32 ipestatus,
 				  u32 csi2status)
 {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Per-CCIC ratelimit, so an error storm on one CCIC cannot mask another */
+	struct ratelimit_state *rs = &ccic->ipe_error_rs;
+#else
 	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 20);
+#endif
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	if (__ratelimit(rs)) {
+#else
 	if (__ratelimit(&rs)) {
+#endif
 		pr_err("CCIC%d: interrupt status 0x%08x, csi2 status 0x%08x\n",
 		       ccic->index, ipestatus, csi2status);
 	} else {
@@ -989,6 +998,14 @@ static int ccic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "camera: Could not allocate ccic dev\n");
 		return -ENOMEM;
 	}
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor probe: set up the per-CCIC ratelimit used by
+	 * ipe_error_irq_handler(). A zeroed state never limits, which would
+	 * leave the CSI2PHYERRS soft lockup protection inactive.
+	 */
+	ratelimit_state_init(&ccic_dev->ipe_error_rs, 5 * HZ, 20);
+#endif
 
 	ccic_ctrl = devm_kzalloc(&pdev->dev, sizeof(*ccic_ctrl), GFP_KERNEL);
 	if (!ccic_ctrl) {
