@@ -825,6 +825,11 @@ static void cvdev_sensor_negotiate(struct ccic_vnode *sc_vnode,
 	f->fmt.pix_mp.width = sfmt.format.width;
 	f->fmt.pix_mp.height = sfmt.format.height;
 
+	/* Recompute lanes and link rate for the new sensor mode. */
+	if (sfmt.format.width != sc_vnode->cur_fmt.fmt.pix_mp.width ||
+	    sfmt.format.height != sc_vnode->cur_fmt.fmt.pix_mp.height)
+		sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
+
 out_sensor_unlock:
 	mutex_unlock(&ccic_dev->sensor_lock);
 out_stream_unlock:
