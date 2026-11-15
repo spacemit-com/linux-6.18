@@ -747,6 +747,91 @@ static int cvdev_ensure_path_configured(struct ccic_vnode *sc_vnode)
 	return cvdev_config_default_path(sc_vnode);
 }
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/*
+ * Ask the sensor which mode it will stream in and program the DMA geometry
+ * from that answer instead of from the application request alone: a sensor
+ * that only offers 1080p would otherwise leave the DMA window sized for 4K.
+ *
+ * A sensor whose active bus format has a different sample width than the
+ * requested memory format is left alone. Those modes (the ov5647 RAW8
+ * 800x640 one, for instance) are driven through private sensor ioctls and the
+ * subdev still reports its default mode. A streaming or missing sensor
+ * leaves the request untouched as well, so this never fails an S_FMT.
+ *
+ * The caller holds sc_vnode->mlock.
+ */
+static void cvdev_sensor_negotiate(struct ccic_vnode *sc_vnode,
+				   struct v4l2_format *f, int bit_depth)
+{
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	struct v4l2_subdev_format sfmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_subdev_format orig;
+	struct ccic_async_connection *conn;
+	struct v4l2_subdev *sensor_sd;
+	unsigned int sensor_bpp;
+	int pad, ret;
+
+	mutex_lock(&ccic_dev->sensor_stream_lock);
+	/* The sensor mode is fixed while any path streams from it. */
+	if (ccic_dev->sensor_stream_count)
+		goto out_stream_unlock;
+
+	mutex_lock(&ccic_dev->sensor_lock);
+	sensor_sd = ccic_dev->sensor_sd;
+	conn = ccic_dev->sensor_conn;
+	if (!sensor_sd || !conn) {
+		dev_dbg(ccic_dev->dev, "%s(%s) no bound sensor subdev\n",
+			__func__, sc_vnode->name);
+		goto out_sensor_unlock;
+	}
+
+	pad = media_entity_get_fwnode_pad(&sensor_sd->entity,
+					  conn->asc.match.fwnode,
+					  MEDIA_PAD_FL_SOURCE);
+	if (pad < 0)
+		goto out_sensor_unlock;
+
+	sfmt.pad = pad;
+	if (v4l2_subdev_call(sensor_sd, pad, get_fmt, NULL, &sfmt))
+		goto out_sensor_unlock;
+
+	sensor_bpp = cvdev_mbus_code_bpp(sfmt.format.code);
+	if (!sensor_bpp || sensor_bpp != bit_depth)
+		goto out_sensor_unlock;
+
+	orig = sfmt;
+	sfmt.format.width = f->fmt.pix_mp.width;
+	sfmt.format.height = f->fmt.pix_mp.height;
+	ret = v4l2_subdev_call(sensor_sd, pad, set_fmt, NULL, &sfmt);
+	if (ret) {
+		dev_warn(ccic_dev->dev,
+			 "%s(%s) sensor set_fmt(%ux%u) failed: %d\n",
+			 __func__, sc_vnode->name, sfmt.format.width,
+			 sfmt.format.height, ret);
+		goto out_sensor_unlock;
+	}
+
+	/* The DMA is set up for the old code, so put the old mode back. */
+	if (sfmt.format.code != orig.format.code) {
+		dev_warn(ccic_dev->dev,
+			 "%s(%s) sensor changed code 0x%x to 0x%x, keep the old mode\n",
+			 __func__, sc_vnode->name, orig.format.code,
+			 sfmt.format.code);
+		v4l2_subdev_call(sensor_sd, pad, set_fmt, NULL, &orig);
+		goto out_sensor_unlock;
+	}
+
+	f->fmt.pix_mp.width = sfmt.format.width;
+	f->fmt.pix_mp.height = sfmt.format.height;
+
+out_sensor_unlock:
+	mutex_unlock(&ccic_dev->sensor_lock);
+out_stream_unlock:
+	mutex_unlock(&ccic_dev->sensor_stream_lock);
+}
+#endif /* CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION */
+
 static void cvdev_return_all_buffers(struct ccic_vnode *sc_vnode,
 				     enum vb2_buffer_state state);
 
@@ -1454,6 +1539,16 @@ static int __cvdev_vidioc_s_fmt_vid_cap_mplane(struct file *file, void *fh, stru
 			&f->fmt.pix_mp.pixelformat, f->fmt.pix_mp.pixelformat);
 		return ret;
 	}
+
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor S_FMT: size the DMA window from the mode the
+	 * sensor will stream instead of from the request alone.
+	 */
+	cvdev_sensor_negotiate(sc_vnode, f, bit_depth);
+	width = f->fmt.pix_mp.width;
+	height = f->fmt.pix_mp.height;
+#endif
 
 	ret = cvdev_ensure_path_configured(sc_vnode);
 	if (ret) {
