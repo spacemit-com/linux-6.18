@@ -611,7 +611,7 @@ static int cvdev_config_path(struct ccic_vnode *sc_vnode,
 }
 
 /*
- * Map a raw Bayer media-bus code to its sample width, for the
+ * Map a raw Bayer or YUV422 media-bus code to its sample width, for the
  * V4L2_CID_PIXEL_RATE fallback mul in v4l2_get_link_freq() below.
  * Returns 0 for anything else, which simply disables that fallback.
  */
@@ -633,6 +633,10 @@ static unsigned int cvdev_mbus_code_bpp(u32 code)
 	case MEDIA_BUS_FMT_SGRBG12_1X12:
 	case MEDIA_BUS_FMT_SRGGB12_1X12:
 		return 12;
+	case MEDIA_BUS_FMT_UYVY8_2X8:
+	case MEDIA_BUS_FMT_YUYV8_2X8:
+	case MEDIA_BUS_FMT_YVYU8_2X8:
+		return 16;
 	default:
 		return 0;
 	}
