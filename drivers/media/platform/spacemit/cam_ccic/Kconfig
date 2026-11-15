@@ -19,6 +19,16 @@ config SPACEMIT_K3_CCIC
     help
       Enable support for camera ccic
 
+config SPACEMIT_K3_CCIC_V4L2_EXTENSION
+	bool "SPACEMIT K3 V4L2 extension features"
+	depends on SPACEMIT_K3_CCIC
+	default y
+	help
+	  Enable SpacemiT V4L2 extension features including sensor format
+	  negotiation, YUV422 support, dynamic path reconfiguration and
+	  per-CCIC CSI2 PHY error ratelimit.
+	  Say N to restore original vendor behavior.
+
 config SPACEMIT_K3_CCIC_IOMMU
 	bool "SPACEMIT K3 camera CCIC IOMMU support"
 	depends on SPACEMIT_K3_CCIC
