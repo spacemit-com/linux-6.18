@@ -2647,6 +2647,25 @@ static int soc_dp_dev_init(struct soc_dp_dev *dp)
 
 	soc_dp_reg_write_range(dp, SOC_DPTX_VIDEO_STREAM_ENABLE, 0);
 
+	/*
+	 * soc_dp_hw_disable() clears the analog enables. The local software
+	 * resets above do not restore them, and ACPI has no external reset
+	 * controller to restore their reset values before resume.
+	 */
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_BG_EN, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_LDO_D0, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_LDO_D1, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_LDO_D2, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_LDO_D3, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_P2S_D0, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_P2S_D1, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_P2S_D2, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_P2S_D3, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_DRV_D0, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_DRV_D1, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_DRV_D2, 1);
+	soc_dp_reg_write_range(dp, SOC_DPTX_ANA_TX_EN_DRV_D3, 1);
+
 	// Unmask Interrupts
 	soc_dp_reg_write_range(dp, SOC_DPTX_AUX_REPLY_EVENT_INT_STA_MSK, 0x0);
 	soc_dp_reg_write_range(dp, SOC_DPTX_HDCP_INT_STA_MSK, 0x0);
