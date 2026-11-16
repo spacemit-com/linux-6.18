@@ -643,6 +643,7 @@ static void ufs_spacemit_advertise_quirks(struct ufs_hba *hba)
 	/* break auto hibern8 */
 	hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 	hba->quirks |= UFSHCD_QUIRK_BROKEN_MIXED_DATA_DIR;
+	hba->quirks |= UFSHCD_QUIRK_DELAY_BEFORE_DME_CMDS;
 }
 
 static void ufs_spacemit_set_caps(struct ufs_hba *hba)
@@ -967,35 +968,25 @@ out:
 }
 
 /**
- * ufs_spacemit_device_reset - Toggle device reset line
+ * ufs_spacemit_device_reset - reset an inherited or recovering link
  * @hba: per-adapter instance
  *
- * Toggles the reset line to reset the attached UFS device.
- * On first call, skip reset. On subsequent calls, perform full reset.
- *
- * Returns: 0 on success
+ * Return: 0 on success, or an error if the controller cannot be stopped.
  */
 static int ufs_spacemit_device_reset(struct ufs_hba *hba)
 {
-	static bool is_first_init = true;
+	/* Do not remove the PHY/device clocks while HCE is still active. */
+	ufshcd_hba_stop(hba);
+	if (ufshcd_readl(hba, REG_CONTROLLER_ENABLE) & CONTROLLER_ENABLE)
+		return -ETIMEDOUT;
 
-	if (is_first_init) {
-		is_first_init = false;
-	} else {
-		ufshcd_set_link_off(hba);
-
-		ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
-		mdelay(5);
-
-		ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_MPHY_RST_CTRL);
-		mdelay(5);
-
-		ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
-		mdelay(5);
-
-		dev_dbg(hba->dev, "ufs: ufs_spacemit_device_reset done\n");
-	}
-
+	ufshcd_set_link_off(hba);
+	ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
+	mdelay(5);
+	ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_MPHY_RST_CTRL);
+	mdelay(5);
+	ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
+	mdelay(5);
 	return 0;
 }
 
@@ -1144,55 +1135,6 @@ static void ufs_spacemit_hibern8_notify(struct ufs_hba *hba, enum uic_cmd_dme cm
 
 
 /**
- * ufs_spacemit_hce_enable_notify - Configure HCE enable sequence
- * @hba: host controller instance
- * @status: notification status (PRE_CHANGE or POST_CHANGE)
- *
- * Configures host controller enable with proper sequencing.
- * Handles crypto enable if supported.
- *
- * Returns: 0 on success
- */
-static int ufs_spacemit_hce_enable_notify(struct ufs_hba *hba,
-					     enum ufs_notify_change_status status)
-{
-	static bool is_first_hce = true;
-	u32 val;
-	int timeout;
-
-	if (status == PRE_CHANGE) {
-		if (is_first_hce) {
-			is_first_hce = false;
-		} else {
-			val = ufshcd_readl(hba, REG_CONTROLLER_ENABLE);
-			if (val & CONTROLLER_ENABLE) {
-				ufshcd_writel(hba, CONTROLLER_DISABLE,
-					      REG_CONTROLLER_ENABLE);
-				timeout = MPHY_PLL_LOCK_TIMEOUT_US;
-				while (ufshcd_readl(hba, REG_CONTROLLER_ENABLE) &
-				       CONTROLLER_ENABLE) {
-					if (--timeout <= 0) {
-						/*
-						 * The core ignores the PRE_CHANGE
-						 * return value, so only log here;
-						 * the core enable poll will report
-						 * a hard failure if HCE never clears.
-						 */
-						dev_err(hba->dev,
-							"%s: controller disable timeout, REG_CONTROLLER_ENABLE=0x%08x\n",
-							__func__,
-							ufshcd_readl(hba, REG_CONTROLLER_ENABLE));
-						break;
-					}
-					udelay(1);
-				}
-			}
-		}
-	}
-	return 0;
-}
-
-/**
  * struct ufs_hba_spacemit_vops - UFS Spacemit specific variant operations
  *
  * The variant operations configure the necessary controller and PHY
@@ -1209,7 +1151,6 @@ static const struct ufs_hba_variant_ops ufs_hba_spacemit_vops = {
 	.event_notify = ufs_spacemit_event_notify,
 	.apply_dev_quirks = ufs_spacemit_apply_dev_quirks,
 	.hibern8_notify = ufs_spacemit_hibern8_notify,
-	.hce_enable_notify = ufs_spacemit_hce_enable_notify,
 	.dbg_register_dump = ufs_spacemit_dump_host_regs,
 };
 

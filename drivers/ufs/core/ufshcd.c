@@ -738,7 +738,7 @@ static void ufshcd_print_pwr_info(struct ufs_hba *hba)
 		 hba->pwr_info.hs_rate);
 }
 
-static void ufshcd_device_reset(struct ufs_hba *hba)
+static int ufshcd_device_reset(struct ufs_hba *hba)
 {
 	int err;
 
@@ -753,8 +753,12 @@ static void ufshcd_device_reset(struct ufs_hba *hba)
 		if (hba->dev_info.rtc_type == UFS_RTC_RELATIVE)
 			hba->dev_info.rtc_time_baseline = 0;
 	}
-	if (err != -EOPNOTSUPP)
-		ufshcd_update_evt_hist(hba, UFS_EVT_DEV_RESET, err);
+	if (err == -EOPNOTSUPP)
+		return 0;
+
+	ufshcd_update_evt_hist(hba, UFS_EVT_DEV_RESET, err);
+
+	return err;
 }
 
 void ufshcd_delay_us(unsigned long us, unsigned long tolerance)
@@ -4537,9 +4541,9 @@ int ufshcd_link_recovery(struct ufs_hba *hba)
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	/* Reset the attached device */
-	ufshcd_device_reset(hba);
-
-	ret = ufshcd_host_reset_and_restore(hba);
+	ret = ufshcd_device_reset(hba);
+	if (!ret)
+		ret = ufshcd_host_reset_and_restore(hba);
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	if (ret)
@@ -4802,7 +4806,9 @@ static int ufshcd_change_power_mode(struct ufs_hba *hba,
 #if defined(CONFIG_SCSI_UFS_SPACEMIT_K3)
 	ret = ufshcd_uic_change_pwr_mode(hba, FASTAUTO_MODE << 4 |
 					 FASTAUTO_MODE);
-	mdelay(100);
+	if (ret)
+		return ret;
+	mdelay(1);
 	ret = ufshcd_uic_change_pwr_mode(hba, FAST_MODE << 4 |
 					 FAST_MODE);
 #else
@@ -8032,9 +8038,9 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 		/* Reset the attached device */
-		ufshcd_device_reset(hba);
-
-		err = ufshcd_host_reset_and_restore(hba);
+		err = ufshcd_device_reset(hba);
+		if (!err)
+			err = ufshcd_host_reset_and_restore(hba);
 
 		spin_lock_irqsave(hba->host->host_lock, flags);
 		if (err)
@@ -9222,7 +9228,9 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params)
 	if (!hba->pm_op_in_progress &&
 	    (hba->quirks & UFSHCD_QUIRK_REINIT_AFTER_MAX_GEAR_SWITCH)) {
 		/* Reset the device and controller before doing reinit */
-		ufshcd_device_reset(hba);
+		ret = ufshcd_device_reset(hba);
+		if (ret)
+			return ret;
 		ufs_put_device_desc(hba);
 		ufshcd_hba_stop(hba);
 		ret = ufshcd_hba_enable(hba);
@@ -9995,6 +10003,7 @@ static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
 static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	int ret = 0;
+	int reset_err;
 	bool check_for_bkops;
 	enum ufs_pm_level pm_lvl;
 	enum ufs_dev_pwr_mode req_dev_pwr_mode;
@@ -10139,7 +10148,11 @@ set_link_active:
 	 * further below.
 	 */
 	if (ufshcd_is_ufs_dev_deepsleep(hba)) {
-		ufshcd_device_reset(hba);
+		reset_err = ufshcd_device_reset(hba);
+		if (reset_err) {
+			ret = reset_err;
+			goto enable_scaling;
+		}
 		WARN_ON(!ufshcd_is_link_off(hba));
 	}
 	if (ufshcd_is_link_hibern8(hba) && !ufshcd_uic_hibern8_exit(hba))
@@ -10149,7 +10162,11 @@ set_link_active:
 set_dev_active:
 	/* Can also get here needing to exit DeepSleep */
 	if (ufshcd_is_ufs_dev_deepsleep(hba)) {
-		ufshcd_device_reset(hba);
+		reset_err = ufshcd_device_reset(hba);
+		if (reset_err) {
+			ret = reset_err;
+			goto enable_scaling;
+		}
 		ufshcd_host_reset_and_restore(hba);
 	}
 	if (!ufshcd_set_dev_pwr_mode(hba, UFS_ACTIVE_PWR_MODE))
@@ -10982,7 +10999,9 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	}
 
 	/* Reset the attached device */
-	ufshcd_device_reset(hba);
+	err = ufshcd_device_reset(hba);
+	if (err)
+		goto out_disable;
 
 	ufshcd_init_crypto(hba);
 
