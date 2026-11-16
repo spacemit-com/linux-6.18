@@ -4,11 +4,23 @@
  * Author: Chunyan Zhang <zhangchunyan@iscas.ac.cn>
  */
 
+#include <asm/errata_spacemit.h>
 #include <asm/vector.h>
 #include <linux/raid/pq.h>
 
+/*
+ * The recovery loops below can only run with vl == 16: raid6_vgfmul[] is
+ * 32 bytes wide, the products of the low nibble of a multiplier followed by
+ * the products of its high nibble, and each iteration gathers from both
+ * halves.  vl cannot be raised to VLMAX to keep the store inside a single
+ * full window, so a core whose vector store covers the whole window
+ * regardless of vl would write past the 16 bytes it processed.
+ */
 static int rvv_has_vector(void)
 {
+	if (spacemit_vstore_erratum())
+		return 0;
+
 	return has_vector();
 }
 
