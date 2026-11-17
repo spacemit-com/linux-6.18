@@ -3073,6 +3073,10 @@ static void inno_dp_shutdown(struct platform_device *pdev)
 {
 	struct soc_dp_dev *dp = platform_get_drvdata(pdev);
 
+	/* drvdata only exists once the display master has bound us */
+	if (!dp)
+		return;
+
 #if HOT_PLUG_THREAD_ENABLED
 	cancel_delayed_work_sync(&dp->hpd_work);
 #endif
@@ -3085,6 +3089,9 @@ static int inno_dp_drv_pm_suspend(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct soc_dp_dev *dp = platform_get_drvdata(pdev);
+
+	if (!dp)
+		return 0;
 
 	DRM_INFO("%s()\n", __func__);
 
@@ -3103,6 +3110,9 @@ static int inno_dp_drv_pm_resume(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct soc_dp_dev *dp = platform_get_drvdata(pdev);
+
+	if (!dp)
+		return 0;
 
 	DRM_INFO("%s()\n", __func__);
 
@@ -3134,6 +3144,9 @@ static int inno_dp_drv_pm_suspend_late(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct soc_dp_dev *dp = platform_get_drvdata(pdev);
 	int ret;
+
+	if (!dp)
+		return 0;
 
 	DRM_INFO("%s()\n", __func__);
 
@@ -3168,6 +3181,9 @@ static int inno_dp_drv_pm_resume_early(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct soc_dp_dev *dp = platform_get_drvdata(pdev);
 	int ret;
+
+	if (!dp)
+		return 0;
 
 	DRM_INFO("%s()\n", __func__);
 
