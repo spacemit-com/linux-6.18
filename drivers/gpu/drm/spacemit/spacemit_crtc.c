@@ -1842,6 +1842,12 @@ static int __maybe_unused dpu_rt_pm_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops dpu_pm_ops = {
+	/* Restore ACPI power resources before the DRM master's normal resume
+	 * callback can program CRTC registers. Also keep runtime PM state in
+	 * sync with the system sleep transition.
+	 */
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				    pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(dpu_rt_pm_suspend,
 			dpu_rt_pm_resume,
 			NULL)

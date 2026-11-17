@@ -197,8 +197,37 @@ SYM_FUNC_START(sha256_transform_zvknha_or_zvknhb_zvkb)
 	bnez		NUM_BLOCKS, .Lnext_block
 
 	// Store the new state and return.
+#ifdef CONFIG_RISCV_ERRATA_SPACEMIT_VSTORE
+	// A partial vector store writes the whole store window on this
+	// core, so extract the four live elements and store them one at
+	// a time.  vslidedown.vi shifts within vl, so element 0 is the
+	// k-th original element after k shifts.  FEBA/HGDC are dead here.
+	vmv.x.s		t0, FEBA
+	sw		t0, 20(STATEP)
+	vmv.x.s		t0, HGDC
+	sw		t0, 28(STATEP)
+	vslidedown.vi	FEBA, FEBA, 1
+	vslidedown.vi	HGDC, HGDC, 1
+	vmv.x.s		t0, FEBA
+	sw		t0, 16(STATEP)
+	vmv.x.s		t0, HGDC
+	sw		t0, 24(STATEP)
+	vslidedown.vi	FEBA, FEBA, 1
+	vslidedown.vi	HGDC, HGDC, 1
+	vmv.x.s		t0, FEBA
+	sw		t0, 4(STATEP)
+	vmv.x.s		t0, HGDC
+	sw		t0, 12(STATEP)
+	vslidedown.vi	FEBA, FEBA, 1
+	vslidedown.vi	HGDC, HGDC, 1
+	vmv.x.s		t0, FEBA
+	sw		t0, 0(STATEP)
+	vmv.x.s		t0, HGDC
+	sw		t0, 8(STATEP)
+#else
 	vsuxei8.v	FEBA, (STATEP), INDICES
 	vsuxei8.v	HGDC, (STATEP_C), INDICES
+#endif
 	ret
 SYM_FUNC_END(sha256_transform_zvknha_or_zvknhb_zvkb)
 
