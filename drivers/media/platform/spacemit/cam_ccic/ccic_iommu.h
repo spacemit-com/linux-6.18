@@ -17,6 +17,16 @@
 //#define IOMMU_TRANS_TAB_MAX_NUM (8192)
 //#define IOMMU_TRANS_TAB_MAX_NUM (65536)
 #define IOMMU_TRANS_TAB_MAX_NUM (32768)
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/*
+ * Added: physical address width used for DMMU translated buffers. The
+ * DMMU itself has no 33-bit limit and the bus carries 38 bits; a 24-bit
+ * page number (36 bits) is verified on hardware and covers every board.
+ * The DMA mask and the translation entry both derive from it.
+ */
+#define CCIC_DMMU_PA_BITS (36)
+#define CCIC_DMMU_PFN_MASK (BIT_ULL(CCIC_DMMU_PA_BITS - 12) - 1)
+#endif
 #define MMU_TID(dma_ch) (dma_ch)
 
 #define ccic_mmu_call(mmu_dev, f, args...)             \
