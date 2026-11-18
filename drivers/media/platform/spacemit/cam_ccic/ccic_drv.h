@@ -195,6 +195,12 @@ struct ccic_dev {
 	 * so an error storm on one CCIC cannot mask another CCIC's interrupts.
 	 */
 	struct ratelimit_state ipe_error_rs;
+	/*
+	 * Added: EOF counter and waitqueue used by cvdev_start_streaming() to
+	 * skip the sensor startup frames before publishing the first DMA target.
+	 */
+	atomic_t observed_eof;
+	wait_queue_head_t frame_wait;
 #endif
 	struct v4l2_subdev *sensor_sd;
 	struct ccic_async_connection *sensor_conn;
