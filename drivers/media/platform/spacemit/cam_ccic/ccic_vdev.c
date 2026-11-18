@@ -1024,6 +1024,93 @@ dma_addr_t vb2_buf_paddr(struct vb2_buffer *vb, unsigned int plane_no)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/*
+ * Minimum CSI EOF count before the first DMA target is published.
+ * xc7160 at 25 fps gives an 80 ms budget per frame; two frames means
+ * we skip the sensor's startup transient before we start capturing.
+ */
+#define CVDEV_EOF_SETTLE_COUNT 2
+/* Longest we will wait for CVDEV_EOF_SETTLE_COUNT frames (ms). */
+#define CVDEV_EOF_SETTLE_TIMEOUT_MS 1000
+
+static int cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
+	struct ccic_dma *ccic_dma = get_ccic_dma();
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	struct device *dev = ccic_dev->dev;
+	struct ccic_vbuffer *sc_vb = NULL;
+	unsigned int eof_before;
+	int ret = 0;
+
+	pr_debug("%s(%s)", __func__, sc_vnode->name);
+	sc_vnode->total_frm = 0;
+	sc_vnode->sw_err_frm = 0;
+	sc_vnode->hw_err_frm = 0;
+	sc_vnode->ok_frm = 0;
+	sc_vnode->frame_id = 0;
+
+	ret = cvdev_ensure_path_configured(sc_vnode);
+	if (ret)
+		goto err_return_buffers;
+
+	/*
+	 * Open the sensor first so its frames flow before we give the DMA
+	 * its first target. We wait for CVDEV_EOF_SETTLE_COUNT CSI frames to
+	 * complete, which guarantees the data lane is stable and the sensor
+	 * has committed to its programmed mode. The count is sampled only
+	 * once the sensor has started: frames that end while it starts up
+	 * are not stable, and counting them let the first DMA frame fail.
+	 */
+	ret = cvdev_sensor_stream_get(sc_vnode);
+	if (ret)
+		goto err_return_buffers;
+
+	eof_before = atomic_read(&ccic_dev->observed_eof);
+	if (!wait_event_timeout(ccic_dev->frame_wait,
+			(unsigned int)(atomic_read(&ccic_dev->observed_eof) -
+				       eof_before) >= CVDEV_EOF_SETTLE_COUNT,
+			msecs_to_jiffies(CVDEV_EOF_SETTLE_TIMEOUT_MS))) {
+		dev_warn(dev, "%s no stable CSI frame within %u ms, starting anyway\n",
+			 sc_vnode->name, CVDEV_EOF_SETTLE_TIMEOUT_MS);
+	}
+
+	ret = ccic_dma_ch_irq_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	if (ret < 0) {
+		dev_err(dev, "%s(%s) ccic_dma_ch_irq_enable failed ret=%d\n",
+			__func__, sc_vnode->name, ret);
+		goto err_sensor_put;
+	}
+	ret = ccic_dma_ch_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	if (ret < 0) {
+		dev_err(dev, "%s(%s) ccic_dma_ch_enable failed ret=%d\n",
+			__func__, sc_vnode->name, ret);
+		ccic_dma_ch_irq_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 0);
+		goto err_sensor_put;
+	}
+
+	ret = cvdev_dq_idle_vbuffer(sc_vnode, &sc_vb);
+	if (ret) {
+		dev_info(dev, "%s(%s) no initial buffer available\n",
+			 __func__, sc_vnode->name);
+	} else {
+		cvdev_q_busy_vbuffer(sc_vnode, sc_vb);
+	}
+	if (sc_vb) {
+		ccic_update_dma_addr(sc_vnode, sc_vb, 0);
+		ccic_dma_ch_shadow_ready(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	}
+	sc_vnode->is_streaming = 1;
+	return 0;
+
+err_sensor_put:
+	cvdev_sensor_stream_put(sc_vnode);
+err_return_buffers:
+	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_QUEUED);
+	return ret;
+}
+#else
 static int cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
@@ -1078,6 +1165,7 @@ err_return_buffers:
 	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
+#endif
 
 #if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
 /* Upper bound for the targets already handed to the DMA to finish. */

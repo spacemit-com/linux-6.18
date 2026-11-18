@@ -72,7 +72,12 @@ static void ccic_irqmask(struct ccic_ctrl *ctrl, int on)
 
 	if (on) {
 		//ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Added: IRQ_CSI_EOF is used by cvdev_start_streaming() to wait for stable frames. */
+		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+#else
 		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS);
+#endif
 	}
 }
 
@@ -985,6 +990,11 @@ static irqreturn_t ccic_isr(int irq, void *data)
 	}
 	if (irqs & IRQ_CSI_EOF) {
 		pr_debug("CCIC%d: IRQ_CSI_EOF\n", ccic_dev->index);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Added: cvdev_start_streaming() waits for 2 clean frames before publishing targets. */
+		atomic_inc(&ccic_dev->observed_eof);
+		wake_up(&ccic_dev->frame_wait);
+#endif
 	}
 	return IRQ_HANDLED;
 }
@@ -1021,6 +1031,9 @@ static int ccic_probe(struct platform_device *pdev)
 	 * leave the CSI2PHYERRS soft lockup protection inactive.
 	 */
 	ratelimit_state_init(&ccic_dev->ipe_error_rs, 5 * HZ, 20);
+	/* Added: used by cvdev_start_streaming() to wait for stable sensor frames. */
+	atomic_set(&ccic_dev->observed_eof, 0);
+	init_waitqueue_head(&ccic_dev->frame_wait);
 #endif
 
 	ccic_ctrl = devm_kzalloc(&pdev->dev, sizeof(*ccic_ctrl), GFP_KERNEL);
