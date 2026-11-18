@@ -189,6 +189,10 @@ static int ccic_clk_enable(struct ccic_ctrl *ctrl, int en)
 			}
 
 			ccic_csi2idi_reset(ccic_dev, 0);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/* Added: pairs with disable_irq() in probe and power off. */
+			enable_irq(ccic_dev->irq);
+#endif
 #ifdef CONFIG_SPACEMIT_K3_CCIC_IOMMU
 			//set mmu timeout default addr
 			mmu_dev->ops->set_timeout_default_addr(mmu_dev, (uint64_t)rsvd_phy_addr);
@@ -200,6 +204,18 @@ static int ccic_clk_enable(struct ccic_ctrl *ctrl, int en)
 		mutex_lock(&ctrl->lock);
 		v = atomic_dec_return(&ctrl->usr_cnt);
 		if (v == 0) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/*
+			 * Added: ccic_isr() must not touch the registers once the
+			 * clocks below are gated. An MSI already delivered is not
+			 * withdrawn by masking the device and synchronize_irq()
+			 * does not wait for it, so disable the line, which also
+			 * waits for a running handler, then mask and clear.
+			 */
+			disable_irq(ccic_dev->irq);
+			ccic_reg_write(ccic_dev, REG_IRQMASK, 0);
+			ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS);
+#endif
 			ccic_csi2idi_reset(ccic_dev, 1);
 			clk_disable_unprepare(ccic_dev->axi_clk);
 			reset_control_assert(ccic_dev->isp_cibus_reset);
@@ -1037,6 +1053,14 @@ static int ccic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "fail to request irq\n");
 		return ret;
 	}
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor probe: the registers are unclocked until the
+	 * first open. ccic_clk_enable() enables the line after the clocks
+	 * are on and disables it again before they are gated.
+	 */
+	disable_irq(ccic_dev->irq);
+#endif
 
 	/* ccic device and ctrl init */
 	ccic_ctrl->ccic_dev = ccic_dev;
