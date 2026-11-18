@@ -1079,6 +1079,118 @@ err_return_buffers:
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/* Upper bound for the targets already handed to the DMA to finish. */
+#define CVDEV_STOP_DRAIN_MS 500
+
+/* True once every target handed to the DMA has completed or failed. */
+static bool cvdev_busy_targets_done(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_vbuffer *pos = NULL;
+	unsigned long flags = 0;
+	bool done = true;
+
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_for_each_entry(pos, &sc_vnode->busy_list, list_entry) {
+		if (!(pos->flags & (BUF_FLAG_DONE_TOUCH | BUF_FLAG_HW_ERR |
+				    BUF_FLAG_SW_ERR))) {
+			done = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	return done;
+}
+
+/*
+ * A tasklet owns its work item until it returns it to the idle list, so
+ * wait for every tasklet of this vnode before the buffers are returned.
+ */
+static void cvdev_kill_dma_tasklets(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_dma_context *dma_ctx = &sc_vnode->dma_ctx;
+	struct ccic_dma_work_struct *works[CCIC_DMA_WORK_MAX_CNT];
+	struct ccic_dma_work_struct *work = NULL;
+	unsigned int count = 0;
+	unsigned long flags = 0;
+
+	spin_lock_irqsave(&dma_ctx->slock, flags);
+	list_for_each_entry(work, &dma_ctx->dma_work_idle_list, idle_list_entry) {
+		if (count < ARRAY_SIZE(works))
+			works[count++] = work;
+	}
+	list_for_each_entry(work, &dma_ctx->dma_work_busy_list, busy_list_entry) {
+		if (count < ARRAY_SIZE(works))
+			works[count++] = work;
+	}
+	spin_unlock_irqrestore(&dma_ctx->slock, flags);
+
+	while (count)
+		tasklet_kill(&works[--count]->dma_tasklet);
+}
+
+/*
+ * Stop the channel only after the targets it already owns are written:
+ * disabling it mid-frame leaves outstanding writes behind. The wait is
+ * uninterruptible and bounded, so a pending signal cannot skip it.
+ */
+static void cvdev_stop_streaming(struct vb2_queue *q)
+{
+	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
+	struct ccic_dma *ccic_dma = get_ccic_dma();
+	unsigned int dma_ch = sc_vnode->dma_ctx.dma_ch;
+	unsigned long flags = 0;
+	LIST_HEAD(held_list);
+
+	pr_debug("%s(%s) enter", __func__, sc_vnode->name);
+
+	pr_notice("%s total_frm(%u) sw_err_frm(%u) hw_err_frm(%u) ok_frm(%u)\n",
+			sc_vnode->name, sc_vnode->total_frm, sc_vnode->sw_err_frm, sc_vnode->hw_err_frm, sc_vnode->ok_frm);
+
+	/*
+	 * The DMA IRQ publishes the next target from queued_list at each SOF.
+	 * Hold those buffers back; QBUF cannot add more while mlock is held.
+	 * The IRQ sync lets a handler that already took one finish moving it
+	 * to busy_list, so the wait below sees it.
+	 */
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_splice_init(&sc_vnode->queued_list, &held_list);
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	synchronize_irq(ccic_dma->irq);
+
+	if (!wait_event_timeout(sc_vnode->waitq_head,
+				cvdev_busy_targets_done(sc_vnode),
+				msecs_to_jiffies(CVDEV_STOP_DRAIN_MS)))
+		dev_warn(sc_vnode->ccic_dev->dev,
+			 "%s DMA targets not finished in %u ms, stopping anyway\n",
+			 sc_vnode->name, CVDEV_STOP_DRAIN_MS);
+
+	ccic_dma_ch_shadow_ready(ccic_dma, dma_ch, 0);
+	ccic_dma_ch_enable(ccic_dma, dma_ch, 0);
+	ccic_dma_ch_irq_enable(ccic_dma, dma_ch, 0);
+	/* Read back so the writes above have landed before the IRQ sync. */
+	ccic_dma_get_irq0(ccic_dma);
+
+	spin_lock_irqsave(&sc_vnode->waitq_head.lock, flags);
+	sc_vnode->in_streamoff = 1;
+	spin_unlock_irqrestore(&sc_vnode->waitq_head.lock, flags);
+	synchronize_irq(ccic_dma->irq);
+	cvdev_kill_dma_tasklets(sc_vnode);
+	cvdev_sensor_stream_put(sc_vnode);
+
+	sc_vnode->is_streaming = 0;
+	/* queued_buf_cnt was never changed for the held buffers. */
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_splice(&held_list, &sc_vnode->queued_list);
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_ERROR);
+	sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
+	spin_lock_irqsave(&sc_vnode->waitq_head.lock, flags);
+	sc_vnode->in_streamoff = 0;
+	spin_unlock_irqrestore(&sc_vnode->waitq_head.lock, flags);
+	pr_debug("%s(%s) leave", __func__, sc_vnode->name);
+}
+#else
 static void cvdev_stop_streaming(struct vb2_queue *q)
 {
 	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
@@ -1107,6 +1219,7 @@ static void cvdev_stop_streaming(struct vb2_queue *q)
 	spin_unlock_irqrestore(&(sc_vnode->waitq_head.lock), flags);
 	pr_debug("%s(%s) leave", __func__, sc_vnode->name);
 }
+#endif
 
 static void cvdev_buf_queue(struct vb2_buffer *vb)
 {
