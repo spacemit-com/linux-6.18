@@ -980,8 +980,27 @@ static uint32_t cvdev_fill_trans_tab_by_sg(uint32_t *tt_base, struct sg_table *s
 		}
 		end_addr = ((sg_phys(sg) + temp_offset + 0xfff) >> 12) << 12;
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/*
+		 * Added: the table is filled from sg_phys(). A page that swiotlb
+		 * bounced would be written by the hardware and then overwritten by
+		 * its stale bounce copy at DQBUF, and an address the entry cannot
+		 * hold would alias low memory, so refuse both.
+		 */
+		if (sg_dma_address(sg) != sg_phys(sg) ||
+		    end_addr > BIT_ULL(CCIC_DMMU_PA_BITS)) {
+			pr_err_ratelimited("ccic: sg%d phys 0x%llx dma 0x%llx not usable by the DMMU\n",
+					   i, (u64)sg_phys(sg), (u64)sg_dma_address(sg));
+			return 0;
+		}
+#endif
 		for (dmad = start_addr; dmad < end_addr; dmad += 0x1000) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/* Original code, replaced by: the entry takes CCIC_DMMU_PA_BITS, the old mask cut it to 34 bits. */
+			tt_base[tt_size++] = (dmad >> 12) & CCIC_DMMU_PFN_MASK;
+#else
 			tt_base[tt_size++] = (dmad >> 12) & 0x3fffff;
+#endif
 		}
 
 		if (temp_length >= length)

@@ -1102,13 +1102,30 @@ static int ccic_probe(struct platform_device *pdev)
 
 	ccic_device_register(ccic_dev);
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION) && \
+	IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_IOMMU)
+	/*
+	 * Original code, replaced by: capture buffers reach DDR through the
+	 * DMMU, which takes CCIC_DMMU_PA_BITS, so map them directly instead of
+	 * bouncing pages above 8GB through swiotlb. The coherent mask stays at
+	 * 33 bits for the page tables: the vendor TTBH write keeps bit 32 only.
+	 */
+	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(CCIC_DMMU_PA_BITS));
+	if (!ret)
+		ret = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(33));
+#else
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(33));
+#endif
 	if (ret) {
 		dev_err(&pdev->dev, "failed to set DMA mask: %d\n", ret);
 		return ret;
 	}
+#if !(IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION) && \
+      IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_IOMMU))
+	/* Leaving bus_dma_limit at 0 lets the wider mask above take effect. */
 	if (!pdev->dev.bus_dma_limit)
 		pdev->dev.bus_dma_limit = DMA_BIT_MASK(33);
+#endif
 	ret = v4l2_device_register(&pdev->dev, &ccic_dev->v4l2_dev);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to register v4l2 dev\n");
