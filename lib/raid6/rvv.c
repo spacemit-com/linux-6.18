@@ -13,7 +13,92 @@
 #include <linux/raid/pq.h>
 #include "rvv.h"
 
-#define NSIZE	(riscv_v_vsize / 32) /* NSIZE = vlenb */
+/*
+ * The loop step must come from the vsetvli result, not from riscv_v_vsize.
+ * Under CONFIG_SPACEMIT_HMP riscv_v_vsize is pinned to 4096 so that a single
+ * per-task vector context size fits the widest hart, so riscv_v_vsize / 32
+ * evaluates to 128 even on a hart with vlenb == 32.  Stepping the loops by
+ * 128 while an iteration only touches VLMAX bytes skipped three quarters of
+ * every block and left the parity pages wrong.
+ *
+ * The stride is vlmax rather than the per-iteration vl because the wider
+ * bodies address their register groups as d + i * vl, i = 0 .. group-1; vl
+ * has to stay at VLMAX for those offsets to line up.  Since the vsetvli AVL
+ * is x0 that is what it always returns anyway.  The last group of a stripe is
+ * therefore not necessarily whole, so the vector loops stop before it and the
+ * scalar helpers below finish the remainder.  That makes the code correct for
+ * any bytes value instead of requiring callers to pass a length that divides
+ * evenly by group * VLMAX.
+ */
+
+/*
+ * Scalar completion of the trailing partial group.  The vector loops step by
+ * `group * vlmax` and stop as soon as the next group would not fit in
+ * `bytes`, so whatever is left over is finished here with the recurrence the
+ * assembly implements:
+ *
+ *   q = d[z0];  for z = z0-1 .. 0:  q = SHLBYTE(q) ^ d[z];
+ *   p = XOR of all data disks
+ *
+ * where SHLBYTE(q) = (q << 1) ^ 0x1d when bit 7 of q is set.
+ */
+static void raid6_rvv_gen_tail(int disks, unsigned long from,
+			       unsigned long bytes, void **ptrs)
+{
+	u8 **dptr = (u8 **)ptrs;
+	u8 *p = dptr[disks - 2];
+	u8 *q = dptr[disks - 1];
+	int z0 = disks - 3;
+	unsigned long i;
+	int z;
+
+	for (i = from; i < bytes; i++) {
+		u8 qv = dptr[z0][i];
+		u8 pv = 0;
+
+		for (z = z0 - 1; z >= 0; z--) {
+			qv = (qv & 0x80) ? (u8)((qv << 1) ^ 0x1d) : (u8)(qv << 1);
+			qv ^= dptr[z][i];
+		}
+		for (z = 0; z <= z0; z++)
+			pv ^= dptr[z][i];
+
+		p[i] = pv;
+		q[i] = qv;
+	}
+}
+
+/*
+ * Same for the XOR bodies, which only accumulate over the [first, last]
+ * slice and XOR the result into P and Q that already hold a partial sum.
+ */
+static void raid6_rvv_xor_tail(int disks, int first, int last,
+			       unsigned long from, unsigned long bytes,
+			       void **ptrs)
+{
+	u8 **dptr = (u8 **)ptrs;
+	u8 *p = dptr[disks - 2];
+	u8 *q = dptr[disks - 1];
+	int z0 = last;
+	unsigned long i;
+	int z;
+
+	for (i = from; i < bytes; i++) {
+		u8 qv = dptr[z0][i];
+		u8 pv = dptr[z0][i];
+
+		for (z = z0 - 1; z >= 0; z--) {
+			qv = (qv & 0x80) ? (u8)((qv << 1) ^ 0x1d) : (u8)(qv << 1);
+			if (z >= first) {
+				qv ^= dptr[z][i];
+				pv ^= dptr[z][i];
+			}
+		}
+
+		p[i] ^= pv;
+		q[i] ^= qv;
+	}
+}
 
 static int rvv_has_vector(void)
 {
@@ -24,7 +109,7 @@ static void raid6_rvv1_gen_syndrome_real(int disks, unsigned long bytes, void **
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = disks - 3;		/* Highest data disk */
@@ -35,19 +120,19 @@ static void raid6_rvv1_gen_syndrome_real(int disks, unsigned long bytes, void **
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	 /* v0:wp0, v1:wq0, v2:wd0/w20, v3:w10 */
-	for (d = 0; d < bytes; d += NSIZE * 1) {
-		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 1 <= bytes; d += vlmax * 1) {
+		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
 			      "vmv.v.v	v1, v0\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d])
 		);
 
 		for (z = z0 - 1 ; z >= 0 ; z--) {
@@ -56,7 +141,7 @@ static void raid6_rvv1_gen_syndrome_real(int disks, unsigned long bytes, void **
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -71,14 +156,14 @@ static void raid6_rvv1_gen_syndrome_real(int disks, unsigned long bytes, void **
 				      "vxor.vv	v0, v0, v2\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
 				      [x1d]"r"(0x1d)
 			);
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] = wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] = wq$$;
+		 * *(unative_t *)&p[d+vl*$$] = wp$$;
+		 * *(unative_t *)&q[d+vl*$$] = wq$$;
 		 */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
@@ -86,10 +171,12 @@ static void raid6_rvv1_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vse8.v	v1, (%[wq0])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_gen_tail(disks, d, bytes, ptrs);
 }
 
 static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
@@ -97,7 +184,7 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = stop;		/* P/Q right side optimization */
@@ -108,19 +195,19 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/* v0:wp0, v1:wq0, v2:wd0/w20, v3:w10 */
-	for (d = 0 ; d < bytes ; d += NSIZE * 1) {
-		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0 ; d + vlmax * 1 <= bytes ; d += vlmax * 1) {
+		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
 			      "vmv.v.v	v1, v0\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d])
 		);
 
 		/* P/Q data pages */
@@ -130,7 +217,7 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -145,7 +232,7 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 				      "vxor.vv	v0, v0, v2\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
 				      [x1d]"r"(0x1d)
 			);
 		}
@@ -171,8 +258,8 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] ^= wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] ^= wq$$;
+		 * *(unative_t *)&p[d+vl*$$] ^= wp$$;
+		 * *(unative_t *)&q[d+vl*$$] ^= wq$$;
 		 * v0:wp0, v1:wq0, v2:p0, v3:q0
 		 */
 		asm volatile (".option	push\n"
@@ -185,17 +272,20 @@ static void raid6_rvv1_xor_syndrome_real(int disks, int start, int stop,
 			      "vse8.v	v3, (%[wq0])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_xor_tail(disks, start, stop,
+				   d, bytes, ptrs);
 }
 
 static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **ptrs)
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = disks - 3;		/* Highest data disk */
@@ -206,15 +296,15 @@ static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
 	 * v0:wp0, v1:wq0, v2:wd0/w20, v3:w10
 	 * v4:wp1, v5:wq1, v6:wd1/w21, v7:w11
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 2) {
-		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 2 <= bytes; d += vlmax * 2) {
+		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -223,8 +313,8 @@ static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vmv.v.v	v5, v4\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax])
 		);
 
 		for (z = z0 - 1; z >= 0; z--) {
@@ -233,7 +323,7 @@ static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -256,15 +346,15 @@ static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **
 				      "vxor.vv	v4, v4, v6\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] = wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] = wq$$;
+		 * *(unative_t *)&p[d+vl*$$] = wp$$;
+		 * *(unative_t *)&q[d+vl*$$] = wq$$;
 		 */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
@@ -274,12 +364,14 @@ static void raid6_rvv2_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vse8.v	v5, (%[wq1])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_gen_tail(disks, d, bytes, ptrs);
 }
 
 static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
@@ -287,7 +379,7 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = stop;		/* P/Q right side optimization */
@@ -298,15 +390,15 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
 	 * v0:wp0, v1:wq0, v2:wd0/w20, v3:w10
 	 * v4:wp1, v5:wq1, v6:wd1/w21, v7:w11
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 2) {
-		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 2 <= bytes; d += vlmax * 2) {
+		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -315,8 +407,8 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 			      "vmv.v.v	v5, v4\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax])
 		);
 
 		/* P/Q data pages */
@@ -326,7 +418,7 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -349,8 +441,8 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 				      "vxor.vv	v4, v4, v6\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
@@ -381,8 +473,8 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] ^= wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] ^= wq$$;
+		 * *(unative_t *)&p[d+vl*$$] ^= wp$$;
+		 * *(unative_t *)&q[d+vl*$$] ^= wq$$;
 		 * v0:wp0, v1:wq0, v2:p0, v3:q0
 		 * v4:wp1, v5:wq1, v6:p1, v7:q1
 		 */
@@ -403,19 +495,22 @@ static void raid6_rvv2_xor_syndrome_real(int disks, int start, int stop,
 			      "vse8.v	v7, (%[wq1])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_xor_tail(disks, start, stop,
+				   d, bytes, ptrs);
 }
 
 static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **ptrs)
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = disks - 3;	/* Highest data disk */
@@ -426,7 +521,7 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
@@ -435,8 +530,8 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 	 * v8:wp2, v9:wq2, v10:wd2/w22, v11:w12
 	 * v12:wp3, v13:wq3, v14:wd3/w23, v15:w13
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 4) {
-		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 4 <= bytes; d += vlmax * 4) {
+		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -449,10 +544,10 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vmv.v.v	v13, v12\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE]),
-			      [wp2]"r"(&dptr[z0][d + 2 * NSIZE]),
-			      [wp3]"r"(&dptr[z0][d + 3 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax]),
+			      [wp2]"r"(&dptr[z0][d + 2 * vlmax]),
+			      [wp3]"r"(&dptr[z0][d + 3 * vlmax])
 		);
 
 		for (z = z0 - 1; z >= 0; z--) {
@@ -461,7 +556,7 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -500,17 +595,17 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 				      "vxor.vv	v12, v12, v14\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
-				      [wd2]"r"(&dptr[z][d + 2 * NSIZE]),
-				      [wd3]"r"(&dptr[z][d + 3 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
+				      [wd2]"r"(&dptr[z][d + 2 * vlmax]),
+				      [wd3]"r"(&dptr[z][d + 3 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] = wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] = wq$$;
+		 * *(unative_t *)&p[d+vl*$$] = wp$$;
+		 * *(unative_t *)&q[d+vl*$$] = wq$$;
 		 */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
@@ -524,16 +619,18 @@ static void raid6_rvv4_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vse8.v	v13, (%[wq3])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1]),
-			      [wp2]"r"(&p[d + NSIZE * 2]),
-			      [wq2]"r"(&q[d + NSIZE * 2]),
-			      [wp3]"r"(&p[d + NSIZE * 3]),
-			      [wq3]"r"(&q[d + NSIZE * 3])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1]),
+			      [wp2]"r"(&p[d + vlmax * 2]),
+			      [wq2]"r"(&q[d + vlmax * 2]),
+			      [wp3]"r"(&p[d + vlmax * 3]),
+			      [wq3]"r"(&q[d + vlmax * 3])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_gen_tail(disks, d, bytes, ptrs);
 }
 
 static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
@@ -541,7 +638,7 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = stop;		/* P/Q right side optimization */
@@ -552,7 +649,7 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
@@ -561,8 +658,8 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 	 * v8:wp2, v9:wq2, v10:wd2/w22, v11:w12
 	 * v12:wp3, v13:wq3, v14:wd3/w23, v15:w13
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 4) {
-		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 4 <= bytes; d += vlmax * 4) {
+		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -575,10 +672,10 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 			      "vmv.v.v	v13, v12\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE]),
-			      [wp2]"r"(&dptr[z0][d + 2 * NSIZE]),
-			      [wp3]"r"(&dptr[z0][d + 3 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax]),
+			      [wp2]"r"(&dptr[z0][d + 2 * vlmax]),
+			      [wp3]"r"(&dptr[z0][d + 3 * vlmax])
 		);
 
 		/* P/Q data pages */
@@ -588,7 +685,7 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -627,10 +724,10 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 				      "vxor.vv	v12, v12, v14\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
-				      [wd2]"r"(&dptr[z][d + 2 * NSIZE]),
-				      [wd3]"r"(&dptr[z][d + 3 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
+				      [wd2]"r"(&dptr[z][d + 2 * vlmax]),
+				      [wd3]"r"(&dptr[z][d + 3 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
@@ -671,8 +768,8 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] ^= wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] ^= wq$$;
+		 * *(unative_t *)&p[d+vl*$$] ^= wp$$;
+		 * *(unative_t *)&q[d+vl*$$] ^= wq$$;
 		 * v0:wp0, v1:wq0, v2:p0, v3:q0
 		 * v4:wp1, v5:wq1, v6:p1, v7:q1
 		 * v8:wp2, v9:wq2, v10:p2, v11:q2
@@ -709,23 +806,26 @@ static void raid6_rvv4_xor_syndrome_real(int disks, int start, int stop,
 			      "vse8.v	v15, (%[wq3])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1]),
-			      [wp2]"r"(&p[d + NSIZE * 2]),
-			      [wq2]"r"(&q[d + NSIZE * 2]),
-			      [wp3]"r"(&p[d + NSIZE * 3]),
-			      [wq3]"r"(&q[d + NSIZE * 3])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1]),
+			      [wp2]"r"(&p[d + vlmax * 2]),
+			      [wq2]"r"(&q[d + vlmax * 2]),
+			      [wp3]"r"(&p[d + vlmax * 3]),
+			      [wq3]"r"(&q[d + vlmax * 3])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_xor_tail(disks, start, stop,
+				   d, bytes, ptrs);
 }
 
 static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **ptrs)
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = disks - 3;	/* Highest data disk */
@@ -736,7 +836,7 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
@@ -749,8 +849,8 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 	 * v24:wp6, v25:wq6, v26:wd6/w26, v27:w16
 	 * v28:wp7, v29:wq7, v30:wd7/w27, v31:w17
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 8) {
-		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 8 <= bytes; d += vlmax * 8) {
+		/* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -771,14 +871,14 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vmv.v.v	v29, v28\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE]),
-			      [wp2]"r"(&dptr[z0][d + 2 * NSIZE]),
-			      [wp3]"r"(&dptr[z0][d + 3 * NSIZE]),
-			      [wp4]"r"(&dptr[z0][d + 4 * NSIZE]),
-			      [wp5]"r"(&dptr[z0][d + 5 * NSIZE]),
-			      [wp6]"r"(&dptr[z0][d + 6 * NSIZE]),
-			      [wp7]"r"(&dptr[z0][d + 7 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax]),
+			      [wp2]"r"(&dptr[z0][d + 2 * vlmax]),
+			      [wp3]"r"(&dptr[z0][d + 3 * vlmax]),
+			      [wp4]"r"(&dptr[z0][d + 4 * vlmax]),
+			      [wp5]"r"(&dptr[z0][d + 5 * vlmax]),
+			      [wp6]"r"(&dptr[z0][d + 6 * vlmax]),
+			      [wp7]"r"(&dptr[z0][d + 7 * vlmax])
 		);
 
 		for (z = z0 - 1; z >= 0; z--) {
@@ -787,7 +887,7 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -858,21 +958,21 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 				      "vxor.vv	v28, v28, v30\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
-				      [wd2]"r"(&dptr[z][d + 2 * NSIZE]),
-				      [wd3]"r"(&dptr[z][d + 3 * NSIZE]),
-				      [wd4]"r"(&dptr[z][d + 4 * NSIZE]),
-				      [wd5]"r"(&dptr[z][d + 5 * NSIZE]),
-				      [wd6]"r"(&dptr[z][d + 6 * NSIZE]),
-				      [wd7]"r"(&dptr[z][d + 7 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
+				      [wd2]"r"(&dptr[z][d + 2 * vlmax]),
+				      [wd3]"r"(&dptr[z][d + 3 * vlmax]),
+				      [wd4]"r"(&dptr[z][d + 4 * vlmax]),
+				      [wd5]"r"(&dptr[z][d + 5 * vlmax]),
+				      [wd6]"r"(&dptr[z][d + 6 * vlmax]),
+				      [wd7]"r"(&dptr[z][d + 7 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] = wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] = wq$$;
+		 * *(unative_t *)&p[d+vl*$$] = wp$$;
+		 * *(unative_t *)&q[d+vl*$$] = wq$$;
 		 */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
@@ -894,24 +994,26 @@ static void raid6_rvv8_gen_syndrome_real(int disks, unsigned long bytes, void **
 			      "vse8.v	v29, (%[wq7])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1]),
-			      [wp2]"r"(&p[d + NSIZE * 2]),
-			      [wq2]"r"(&q[d + NSIZE * 2]),
-			      [wp3]"r"(&p[d + NSIZE * 3]),
-			      [wq3]"r"(&q[d + NSIZE * 3]),
-			      [wp4]"r"(&p[d + NSIZE * 4]),
-			      [wq4]"r"(&q[d + NSIZE * 4]),
-			      [wp5]"r"(&p[d + NSIZE * 5]),
-			      [wq5]"r"(&q[d + NSIZE * 5]),
-			      [wp6]"r"(&p[d + NSIZE * 6]),
-			      [wq6]"r"(&q[d + NSIZE * 6]),
-			      [wp7]"r"(&p[d + NSIZE * 7]),
-			      [wq7]"r"(&q[d + NSIZE * 7])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1]),
+			      [wp2]"r"(&p[d + vlmax * 2]),
+			      [wq2]"r"(&q[d + vlmax * 2]),
+			      [wp3]"r"(&p[d + vlmax * 3]),
+			      [wq3]"r"(&q[d + vlmax * 3]),
+			      [wp4]"r"(&p[d + vlmax * 4]),
+			      [wq4]"r"(&q[d + vlmax * 4]),
+			      [wp5]"r"(&p[d + vlmax * 5]),
+			      [wq5]"r"(&q[d + vlmax * 5]),
+			      [wp6]"r"(&p[d + vlmax * 6]),
+			      [wq6]"r"(&q[d + vlmax * 6]),
+			      [wp7]"r"(&p[d + vlmax * 7]),
+			      [wq7]"r"(&q[d + vlmax * 7])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_gen_tail(disks, d, bytes, ptrs);
 }
 
 static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
@@ -919,7 +1021,7 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 {
 	u8 **dptr = (u8 **)ptrs;
 	u8 *p, *q;
-	unsigned long vl, d;
+	unsigned long vlmax, d;
 	int z, z0;
 
 	z0 = stop;		/* P/Q right side optimization */
@@ -930,7 +1032,7 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 		      ".option	arch,+v\n"
 		      "vsetvli	%0, x0, e8, m1, ta, ma\n"
 		      ".option	pop\n"
-		      : "=&r" (vl)
+		      : "=&r" (vlmax)
 	);
 
 	/*
@@ -943,8 +1045,8 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 	 * v24:wp6, v25:wq6, v26:wd6/w26, v27:w16
 	 * v28:wp7, v29:wq7, v30:wd7/w27, v31:w17
 	 */
-	for (d = 0; d < bytes; d += NSIZE * 8) {
-		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*NSIZE]; */
+	for (d = 0; d + vlmax * 8 <= bytes; d += vlmax * 8) {
+		 /* wq$$ = wp$$ = *(unative_t *)&dptr[z0][d+$$*vlmax]; */
 		asm volatile (".option	push\n"
 			      ".option	arch,+v\n"
 			      "vle8.v	v0, (%[wp0])\n"
@@ -965,14 +1067,14 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 			      "vmv.v.v	v29, v28\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&dptr[z0][d + 0 * NSIZE]),
-			      [wp1]"r"(&dptr[z0][d + 1 * NSIZE]),
-			      [wp2]"r"(&dptr[z0][d + 2 * NSIZE]),
-			      [wp3]"r"(&dptr[z0][d + 3 * NSIZE]),
-			      [wp4]"r"(&dptr[z0][d + 4 * NSIZE]),
-			      [wp5]"r"(&dptr[z0][d + 5 * NSIZE]),
-			      [wp6]"r"(&dptr[z0][d + 6 * NSIZE]),
-			      [wp7]"r"(&dptr[z0][d + 7 * NSIZE])
+			      [wp0]"r"(&dptr[z0][d]),
+			      [wp1]"r"(&dptr[z0][d + 1 * vlmax]),
+			      [wp2]"r"(&dptr[z0][d + 2 * vlmax]),
+			      [wp3]"r"(&dptr[z0][d + 3 * vlmax]),
+			      [wp4]"r"(&dptr[z0][d + 4 * vlmax]),
+			      [wp5]"r"(&dptr[z0][d + 5 * vlmax]),
+			      [wp6]"r"(&dptr[z0][d + 6 * vlmax]),
+			      [wp7]"r"(&dptr[z0][d + 7 * vlmax])
 		);
 
 		/* P/Q data pages */
@@ -982,7 +1084,7 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 			 * w1$$ = SHLBYTE(wq$$);
 			 * w2$$ &= NBYTES(0x1d);
 			 * w1$$ ^= w2$$;
-			 * wd$$ = *(unative_t *)&dptr[z][d+$$*NSIZE];
+			 * wd$$ = *(unative_t *)&dptr[z][d+$$*vlmax];
 			 * wq$$ = w1$$ ^ wd$$;
 			 * wp$$ ^= wd$$;
 			 */
@@ -1053,14 +1155,14 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 				      "vxor.vv	v28, v28, v30\n"
 				      ".option	pop\n"
 				      : :
-				      [wd0]"r"(&dptr[z][d + 0 * NSIZE]),
-				      [wd1]"r"(&dptr[z][d + 1 * NSIZE]),
-				      [wd2]"r"(&dptr[z][d + 2 * NSIZE]),
-				      [wd3]"r"(&dptr[z][d + 3 * NSIZE]),
-				      [wd4]"r"(&dptr[z][d + 4 * NSIZE]),
-				      [wd5]"r"(&dptr[z][d + 5 * NSIZE]),
-				      [wd6]"r"(&dptr[z][d + 6 * NSIZE]),
-				      [wd7]"r"(&dptr[z][d + 7 * NSIZE]),
+				      [wd0]"r"(&dptr[z][d]),
+				      [wd1]"r"(&dptr[z][d + 1 * vlmax]),
+				      [wd2]"r"(&dptr[z][d + 2 * vlmax]),
+				      [wd3]"r"(&dptr[z][d + 3 * vlmax]),
+				      [wd4]"r"(&dptr[z][d + 4 * vlmax]),
+				      [wd5]"r"(&dptr[z][d + 5 * vlmax]),
+				      [wd6]"r"(&dptr[z][d + 6 * vlmax]),
+				      [wd7]"r"(&dptr[z][d + 7 * vlmax]),
 				      [x1d]"r"(0x1d)
 			);
 		}
@@ -1121,8 +1223,8 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 		}
 
 		/*
-		 * *(unative_t *)&p[d+NSIZE*$$] ^= wp$$;
-		 * *(unative_t *)&q[d+NSIZE*$$] ^= wq$$;
+		 * *(unative_t *)&p[d+vl*$$] ^= wp$$;
+		 * *(unative_t *)&q[d+vl*$$] ^= wq$$;
 		 * v0:wp0, v1:wq0, v2:p0, v3:q0
 		 * v4:wp1, v5:wq1, v6:p1, v7:q1
 		 * v8:wp2, v9:wq2, v10:p2, v11:q2
@@ -1191,24 +1293,27 @@ static void raid6_rvv8_xor_syndrome_real(int disks, int start, int stop,
 			      "vse8.v	v31, (%[wq7])\n"
 			      ".option	pop\n"
 			      : :
-			      [wp0]"r"(&p[d + NSIZE * 0]),
-			      [wq0]"r"(&q[d + NSIZE * 0]),
-			      [wp1]"r"(&p[d + NSIZE * 1]),
-			      [wq1]"r"(&q[d + NSIZE * 1]),
-			      [wp2]"r"(&p[d + NSIZE * 2]),
-			      [wq2]"r"(&q[d + NSIZE * 2]),
-			      [wp3]"r"(&p[d + NSIZE * 3]),
-			      [wq3]"r"(&q[d + NSIZE * 3]),
-			      [wp4]"r"(&p[d + NSIZE * 4]),
-			      [wq4]"r"(&q[d + NSIZE * 4]),
-			      [wp5]"r"(&p[d + NSIZE * 5]),
-			      [wq5]"r"(&q[d + NSIZE * 5]),
-			      [wp6]"r"(&p[d + NSIZE * 6]),
-			      [wq6]"r"(&q[d + NSIZE * 6]),
-			      [wp7]"r"(&p[d + NSIZE * 7]),
-			      [wq7]"r"(&q[d + NSIZE * 7])
+			      [wp0]"r"(&p[d]),
+			      [wq0]"r"(&q[d]),
+			      [wp1]"r"(&p[d + vlmax * 1]),
+			      [wq1]"r"(&q[d + vlmax * 1]),
+			      [wp2]"r"(&p[d + vlmax * 2]),
+			      [wq2]"r"(&q[d + vlmax * 2]),
+			      [wp3]"r"(&p[d + vlmax * 3]),
+			      [wq3]"r"(&q[d + vlmax * 3]),
+			      [wp4]"r"(&p[d + vlmax * 4]),
+			      [wq4]"r"(&q[d + vlmax * 4]),
+			      [wp5]"r"(&p[d + vlmax * 5]),
+			      [wq5]"r"(&q[d + vlmax * 5]),
+			      [wp6]"r"(&p[d + vlmax * 6]),
+			      [wq6]"r"(&q[d + vlmax * 6]),
+			      [wp7]"r"(&p[d + vlmax * 7]),
+			      [wq7]"r"(&q[d + vlmax * 7])
 		);
 	}
+	if (d < bytes)
+		raid6_rvv_xor_tail(disks, start, stop,
+				   d, bytes, ptrs);
 }
 
 RAID6_RVV_WRAPPER(1);
