@@ -1115,6 +1115,12 @@ err_sensor_put:
 	cvdev_sensor_stream_put(sc_vnode);
 err_return_buffers:
 	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_QUEUED);
+	/*
+	 * The CSI setup is lost once the last user closes the node and the
+	 * CCIC clocks are gated, so configure the path again on the next
+	 * start, as after a normal stop.
+	 */
+	sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
 	return ret;
 }
 #else
