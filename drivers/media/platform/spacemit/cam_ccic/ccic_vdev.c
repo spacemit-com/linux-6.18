@@ -1067,13 +1067,20 @@ static int cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto err_return_buffers;
 
+	/*
+	 * No frame end means the CSI link did not come up. Fail STREAMON so
+	 * the application sees the error now instead of waiting for frames
+	 * that will never arrive.
+	 */
 	eof_before = atomic_read(&ccic_dev->observed_eof);
 	if (!wait_event_timeout(ccic_dev->frame_wait,
 			(unsigned int)(atomic_read(&ccic_dev->observed_eof) -
 				       eof_before) >= CVDEV_EOF_SETTLE_COUNT,
 			msecs_to_jiffies(CVDEV_EOF_SETTLE_TIMEOUT_MS))) {
-		dev_warn(dev, "%s no stable CSI frame within %u ms, starting anyway\n",
-			 sc_vnode->name, CVDEV_EOF_SETTLE_TIMEOUT_MS);
+		dev_err(dev, "%s no CSI frame end within %u ms, stream on failed\n",
+			sc_vnode->name, CVDEV_EOF_SETTLE_TIMEOUT_MS);
+		ret = -EIO;
+		goto err_sensor_put;
 	}
 
 	ret = ccic_dma_ch_irq_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
