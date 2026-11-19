@@ -201,6 +201,13 @@ struct ccic_dev {
 	 */
 	atomic_t observed_eof;
 	wait_queue_head_t frame_wait;
+	/*
+	 * Added: time of the last CSI EOF and its gap to the one before, so
+	 * cvdev_stop_streaming() can tell a sensor that stopped sending from
+	 * DMA targets that are still being written.
+	 */
+	ktime_t last_eof;
+	ktime_t eof_interval;
 #endif
 	struct v4l2_subdev *sensor_sd;
 	struct ccic_async_connection *sensor_conn;
