@@ -859,8 +859,15 @@ static int cvdev_sensor_stream_get(struct ccic_vnode *sc_vnode)
 	}
 
 	if (!ccic_dev->sensor_stream_count) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* As on K1, the CCIC IRQ is unmasked only while a path streams. */
+		ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 1);
+#endif
 		ret = v4l2_subdev_call(sensor_sd, video, s_stream, 1);
 		if (ret && ret != -ENOIOCTLCMD) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 0);
+#endif
 			dev_err(dev, "%s(%s) sensor stream on failed ret=%d\n",
 				__func__, sc_vnode->name, ret);
 			mutex_unlock(&ccic_dev->sensor_stream_lock);
@@ -895,8 +902,13 @@ static void cvdev_sensor_stream_put(struct ccic_vnode *sc_vnode)
 	}
 
 	ccic_dev->sensor_stream_count--;
-	if (!ccic_dev->sensor_stream_count)
+	if (!ccic_dev->sensor_stream_count) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Mask first, so the sensor power off is not reported as errors. */
+		ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 0);
+#endif
 		v4l2_subdev_call(sensor_sd, video, s_stream, 0);
+	}
 	mutex_unlock(&ccic_dev->sensor_stream_lock);
 }
 
@@ -2089,7 +2101,15 @@ static int cvdev_open(struct file *file)
 	file->private_data = fh;
 
 	ccic_ctrl->ops->clk_enable(ccic_ctrl, 1);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Original code, replaced by cvdev_sensor_stream_get(), which unmasks
+	 * the CCIC IRQ when the first path of this CCIC starts streaming:
+	 * ccic_ctrl->ops->irq_mask(ccic_ctrl, 1);
+	 */
+#else
 	ccic_ctrl->ops->irq_mask(ccic_ctrl, 1);
+#endif
 	pr_debug("open vnode(%s - %s).", sc_vnode->name, video_device_node_name(vnode));
 	return 0;
 }
