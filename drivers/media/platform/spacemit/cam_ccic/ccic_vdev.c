@@ -1202,6 +1202,12 @@ err_return_buffers:
 #if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
 /* Upper bound for the targets already handed to the DMA to finish. */
 #define CVDEV_STOP_DRAIN_MS 500
+/*
+ * No CSI EOF for this many frame intervals, and at least
+ * CVDEV_STOP_IDLE_MIN_MS, means the sensor has stopped sending.
+ */
+#define CVDEV_STOP_IDLE_FRAMES 2
+#define CVDEV_STOP_IDLE_MIN_MS 100
 
 /* True once every target handed to the DMA has completed or failed. */
 static bool cvdev_busy_targets_done(struct ccic_vnode *sc_vnode)
@@ -1249,6 +1255,54 @@ static void cvdev_kill_dma_tasklets(struct ccic_vnode *sc_vnode)
 		tasklet_kill(&works[--count]->dma_tasklet);
 }
 
+/* Jiffies until the CSI link has been idle long enough, 0 once it has. */
+static unsigned long cvdev_csi_idle_left(struct ccic_dev *ccic_dev)
+{
+	s64 idle_ms = CVDEV_STOP_IDLE_FRAMES *
+		      ktime_to_ms(READ_ONCE(ccic_dev->eof_interval));
+	s64 quiet_ms = ktime_ms_delta(ktime_get(),
+				      READ_ONCE(ccic_dev->last_eof));
+
+	idle_ms = max_t(s64, idle_ms, CVDEV_STOP_IDLE_MIN_MS);
+	if (quiet_ms >= idle_ms)
+		return 0;
+	return msecs_to_jiffies(idle_ms - quiet_ms);
+}
+
+/*
+ * Wait for the targets already handed to the DMA, but only while the
+ * sensor still sends frames. A sensor stopped before STREAMOFF, as
+ * csi-test does, never ends the frame in flight, so its target cannot
+ * complete and there is nothing left to wait for.
+ */
+static void cvdev_drain_dma_targets(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	unsigned long deadline = jiffies + msecs_to_jiffies(CVDEV_STOP_DRAIN_MS);
+	unsigned long idle_left;
+	long left;
+
+	while (!cvdev_busy_targets_done(sc_vnode)) {
+		idle_left = cvdev_csi_idle_left(ccic_dev);
+		if (!idle_left) {
+			dev_dbg(ccic_dev->dev,
+				"%s CSI link idle, not waiting for DMA targets\n",
+				sc_vnode->name);
+			return;
+		}
+		left = (long)(deadline - jiffies);
+		if (left <= 0) {
+			dev_warn(ccic_dev->dev,
+				 "%s DMA targets not finished in %u ms, stopping anyway\n",
+				 sc_vnode->name, CVDEV_STOP_DRAIN_MS);
+			return;
+		}
+		wait_event_timeout(sc_vnode->waitq_head,
+				   cvdev_busy_targets_done(sc_vnode),
+				   min_t(unsigned long, idle_left, left));
+	}
+}
+
 /*
  * Stop the channel only after the targets it already owns are written:
  * disabling it mid-frame leaves outstanding writes behind. The wait is
@@ -1278,12 +1332,7 @@ static void cvdev_stop_streaming(struct vb2_queue *q)
 	spin_unlock_irqrestore(&sc_vnode->slock, flags);
 	synchronize_irq(ccic_dma->irq);
 
-	if (!wait_event_timeout(sc_vnode->waitq_head,
-				cvdev_busy_targets_done(sc_vnode),
-				msecs_to_jiffies(CVDEV_STOP_DRAIN_MS)))
-		dev_warn(sc_vnode->ccic_dev->dev,
-			 "%s DMA targets not finished in %u ms, stopping anyway\n",
-			 sc_vnode->name, CVDEV_STOP_DRAIN_MS);
+	cvdev_drain_dma_targets(sc_vnode);
 
 	ccic_dma_ch_shadow_ready(ccic_dma, dma_ch, 0);
 	ccic_dma_ch_enable(ccic_dma, dma_ch, 0);

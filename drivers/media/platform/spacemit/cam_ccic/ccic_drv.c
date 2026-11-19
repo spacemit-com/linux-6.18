@@ -949,6 +949,19 @@ irqreturn_t ccic_dma_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/* Only ccic_isr() writes these, cvdev_stop_streaming() reads them. */
+static void ccic_note_eof_time(struct ccic_dev *ccic_dev)
+{
+	ktime_t now = ktime_get();
+
+	if (ccic_dev->last_eof)
+		WRITE_ONCE(ccic_dev->eof_interval,
+			   ktime_sub(now, ccic_dev->last_eof));
+	WRITE_ONCE(ccic_dev->last_eof, now);
+}
+#endif
+
 static irqreturn_t ccic_isr(int irq, void *data)
 {
 	struct ccic_dev *ccic_dev = data;
@@ -993,6 +1006,8 @@ static irqreturn_t ccic_isr(int irq, void *data)
 #if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
 		/* Added: cvdev_start_streaming() waits for 2 clean frames before publishing targets. */
 		atomic_inc(&ccic_dev->observed_eof);
+		/* Added: lets cvdev_stop_streaming() spot a stopped sensor. */
+		ccic_note_eof_time(ccic_dev);
 		wake_up(&ccic_dev->frame_wait);
 #endif
 	}
