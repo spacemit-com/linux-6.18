@@ -70,6 +70,25 @@ static void ccic_irqmask(struct ccic_ctrl *ctrl, int on)
 {
 	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Original code, replaced by the code below: the mask was set once at
+	 * open without clearing the latched status, and "off" did nothing.
+	 * As on K1, clear the latched status before unmasking at stream on
+	 * and mask again at stream off. IRQ_CSI_EOF is used by
+	 * cvdev_start_streaming() to wait for stable frames.
+	 */
+	if (on) {
+		/* Each stream starts with a full error report budget. */
+		ratelimit_state_reset_interval(&ccic_dev->ipe_error_rs, 5 * HZ);
+		ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS | IRQ_CSI_EOF);
+		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+	} else {
+		ccic_reg_clear_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+		/* Let a running ccic_isr() finish before the sensor stops. */
+		synchronize_irq(ccic_dev->irq);
+	}
+#else
 	if (on) {
 		//ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS);
 #if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
@@ -79,6 +98,7 @@ static void ccic_irqmask(struct ccic_ctrl *ctrl, int on)
 		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS);
 #endif
 	}
+#endif
 }
 
 static int ccic_config_csi2(struct ccic_dev *ccic_dev, struct mipi_csi2 *csi,
