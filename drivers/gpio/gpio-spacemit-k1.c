@@ -5,6 +5,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/gpio/driver.h>
 #include <linux/gpio/generic.h>
@@ -14,12 +15,15 @@
 #include <linux/irq.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/version.h>
 
 /* register offset structure */
@@ -44,6 +48,14 @@ struct spacemit_gpio_reg_offsets {
 #define SPACEMIT_NR_BANKS		4
 #define SPACEMIT_NR_GPIOS_PER_BANK	32
 #define SPACEMIT_NR_GPIOS_TOTAL		(SPACEMIT_NR_BANKS * SPACEMIT_NR_GPIOS_PER_BANK)
+
+/* MFPR pad edge-detect wake control bits (ACPI pad-wake path) */
+#define SPACEMIT_MFPR_EDGE_RISE		BIT(4)
+#define SPACEMIT_MFPR_EDGE_FALL		BIT(5)
+#define SPACEMIT_MFPR_EDGE_CLEAR	BIT(6)
+#define SPACEMIT_MFPR_EDGE_MASK		(SPACEMIT_MFPR_EDGE_RISE | \
+					 SPACEMIT_MFPR_EDGE_FALL | \
+					 SPACEMIT_MFPR_EDGE_CLEAR)
 
 /* K1 reg_offsets */
 static const struct spacemit_gpio_reg_offsets k1_regs = {
@@ -117,12 +129,15 @@ struct spacemit_gpio_bank {
 	u32 irq_mask;
 	u32 irq_rising_edge;
 	u32 irq_falling_edge;
+	u32 irq_wake_mask;
+	u32 irq_wake_armed;
 };
 
 struct spacemit_gpio {
 	struct device *dev;
 	struct regmap *rm_gpio;
 	struct regmap *rm_gpio_edge;
+	struct regmap *rm_mfpr;
 	const struct spacemit_gpio_data *data;
 	struct spacemit_gpio_bank sgb[SPACEMIT_NR_BANKS];
 	/*
@@ -132,6 +147,10 @@ struct spacemit_gpio {
 	 * per bank. See spacemit_gpio_probe().
 	 */
 	struct gpio_chip gc;
+	/* Serializes nested IRQ dispatch across normal and wake IRQ paths. */
+	struct mutex dispatch_lock;
+	raw_spinlock_t wake_lock;
+	int wake_irq;
 	bool unified;
 };
 
@@ -198,11 +217,120 @@ static irqreturn_t spacemit_gpio_irq_handler_unified(int irq, void *dev_id)
 	bool handled = false;
 	unsigned int i;
 
+	guard(mutex)(&sg->dispatch_lock);
+
 	for (i = 0; i < SPACEMIT_NR_BANKS; i++)
 		handled |= spacemit_gpio_handle_bank(&sg->sgb[i], sg->gc.irq.domain,
 						     i * SPACEMIT_NR_GPIOS_PER_BANK);
 
 	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/* Clear and disable MFPR pad edge-detect latch for a pin. */
+static void spacemit_gpio_disarm_pad_wake(struct spacemit_gpio *sg,
+					  unsigned int pin)
+{
+	regmap_update_bits(sg->rm_mfpr, pin * sizeof(u32),
+			   SPACEMIT_MFPR_EDGE_MASK, SPACEMIT_MFPR_EDGE_CLEAR);
+}
+
+/* Arm MFPR pad edge-detect wake on the requested edges for a pin. */
+static void spacemit_gpio_arm_pad_wake(struct spacemit_gpio *sg,
+				       unsigned int pin,
+				       bool rising, bool falling)
+{
+	u32 edges = 0;
+
+	if (rising)
+		edges |= SPACEMIT_MFPR_EDGE_RISE;
+	if (falling)
+		edges |= SPACEMIT_MFPR_EDGE_FALL;
+	if (!edges)
+		return;
+
+	/* Clear any stale latch first, then release PAD_EDGE_CLEAR to arm. */
+	regmap_update_bits(sg->rm_mfpr, pin * sizeof(u32),
+			   SPACEMIT_MFPR_EDGE_MASK,
+			   edges | SPACEMIT_MFPR_EDGE_CLEAR);
+	regmap_update_bits(sg->rm_mfpr, pin * sizeof(u32),
+			   SPACEMIT_MFPR_EDGE_MASK, edges);
+}
+
+/* Restore normal GPIO edge detection for a pin after pad-wake disarm. */
+static void spacemit_gpio_restore_bank_edge(struct spacemit_gpio_bank *gb,
+					    u32 bit)
+{
+	const struct spacemit_gpio_reg_offsets *regs = gb->sg->data->reg_offsets;
+
+	if (!(gb->irq_mask & bit))
+		return;
+
+	if (gb->irq_rising_edge & bit)
+		regmap_write(gb->sg->rm_gpio, gb->bank_offset + regs->gsrer, bit);
+	if (gb->irq_falling_edge & bit)
+		regmap_write(gb->sg->rm_gpio, gb->bank_offset + regs->gsfer, bit);
+}
+
+/* Drain latched pad-wake events from rm_gpio_edge and dispatch armed lines. */
+static bool spacemit_gpio_process_pad_wake(struct spacemit_gpio *sg)
+{
+	bool handled = false;
+	unsigned int i;
+
+	guard(mutex)(&sg->dispatch_lock);
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
+		struct spacemit_gpio_bank *gb = &sg->sgb[i];
+		unsigned long pending;
+		u32 edge = 0, n;
+
+		/*
+		 * rm_gpio_edge is a read-only summary of per-pin MFPR edge
+		 * latches; asserting SPACEMIT_MFPR_EDGE_CLEAR in rm_mfpr is
+		 * what clears the latched status and deasserts wake_irq.
+		 */
+		regmap_read(sg->rm_gpio_edge, i * sizeof(u32), &edge);
+		if (!edge)
+			continue;
+
+		pending = edge;
+		for_each_set_bit(n, &pending, SPACEMIT_NR_GPIOS_PER_BANK) {
+			unsigned int pin = i * SPACEMIT_NR_GPIOS_PER_BANK + n;
+			u32 bit = BIT(n);
+			bool dispatch = false;
+
+			/*
+			 * Always clear the pad latch first so MFPR detection is
+			 * off before normal GPIO edge detection is restored and
+			 * so wake_irq deasserts even for unarmed pins.
+			 */
+			scoped_guard(raw_spinlock_irqsave, &sg->wake_lock) {
+				spacemit_gpio_disarm_pad_wake(sg, pin);
+				if (gb->irq_wake_armed & bit) {
+					gb->irq_wake_armed &= ~bit;
+					spacemit_gpio_restore_bank_edge(gb, bit);
+					dispatch = true;
+				}
+			}
+			handled = true;
+
+			if (dispatch) {
+				unsigned int virq = irq_find_mapping(sg->gc.irq.domain, pin);
+
+				if (virq)
+					handle_nested_irq(virq);
+			}
+		}
+	}
+
+	return handled;
+}
+
+static irqreturn_t spacemit_gpio_wake_irq_handler(int irq, void *dev_id)
+{
+	struct spacemit_gpio *sg = dev_id;
+
+	return spacemit_gpio_process_pad_wake(sg) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 /*
@@ -242,6 +370,8 @@ static void spacemit_gpio_irq_mask(struct irq_data *d)
 	u32 bit;
 	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
+	guard(raw_spinlock_irqsave)(&gb->sg->wake_lock);
+
 	gb->irq_mask &= ~bit;
 	regmap_write(gb->sg->rm_gpio,
 		     gb->bank_offset + gb->sg->data->reg_offsets->gapmask,
@@ -256,7 +386,6 @@ static void spacemit_gpio_irq_mask(struct irq_data *d)
 		regmap_write(gb->sg->rm_gpio,
 			     gb->bank_offset + gb->sg->data->reg_offsets->gcfer,
 			     bit);
-
 }
 
 static void spacemit_gpio_irq_unmask(struct irq_data *d)
@@ -264,17 +393,21 @@ static void spacemit_gpio_irq_unmask(struct irq_data *d)
 	u32 bit;
 	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
+	guard(raw_spinlock_irqsave)(&gb->sg->wake_lock);
+
 	gb->irq_mask |= bit;
 
-	if (gb->irq_rising_edge & bit)
-		regmap_write(gb->sg->rm_gpio,
-			     gb->bank_offset + gb->sg->data->reg_offsets->gsrer,
-			     bit);
+	if (!(gb->irq_wake_armed & bit)) {
+		if (gb->irq_rising_edge & bit)
+			regmap_write(gb->sg->rm_gpio,
+				     gb->bank_offset + gb->sg->data->reg_offsets->gsrer,
+				     bit);
 
-	if (gb->irq_falling_edge & bit)
-		regmap_write(gb->sg->rm_gpio,
-			     gb->bank_offset + gb->sg->data->reg_offsets->gsfer,
-			     bit);
+		if (gb->irq_falling_edge & bit)
+			regmap_write(gb->sg->rm_gpio,
+				     gb->bank_offset + gb->sg->data->reg_offsets->gsfer,
+				     bit);
+	}
 
 	regmap_write(gb->sg->rm_gpio,
 		     gb->bank_offset + gb->sg->data->reg_offsets->gapmask,
@@ -286,11 +419,17 @@ static int spacemit_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 	u32 bit;
 	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
 
+	guard(raw_spinlock_irqsave)(&gb->sg->wake_lock);
+
+	if ((gb->irq_wake_mask & bit) && !(type & IRQ_TYPE_EDGE_BOTH))
+		return -EINVAL;
+
 	if (type & IRQ_TYPE_EDGE_RISING) {
 		gb->irq_rising_edge |= bit;
-		regmap_write(gb->sg->rm_gpio,
-			     gb->bank_offset + gb->sg->data->reg_offsets->gsrer,
-			     bit);
+		if (!(gb->irq_wake_armed & bit))
+			regmap_write(gb->sg->rm_gpio,
+				     gb->bank_offset + gb->sg->data->reg_offsets->gsrer,
+				     bit);
 	} else {
 		gb->irq_rising_edge &= ~bit;
 		regmap_write(gb->sg->rm_gpio,
@@ -300,9 +439,10 @@ static int spacemit_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 
 	if (type & IRQ_TYPE_EDGE_FALLING) {
 		gb->irq_falling_edge |= bit;
-		regmap_write(gb->sg->rm_gpio,
-			     gb->bank_offset + gb->sg->data->reg_offsets->gsfer,
-			     bit);
+		if (!(gb->irq_wake_armed & bit))
+			regmap_write(gb->sg->rm_gpio,
+				     gb->bank_offset + gb->sg->data->reg_offsets->gsfer,
+				     bit);
 	} else {
 		gb->irq_falling_edge &= ~bit;
 		regmap_write(gb->sg->rm_gpio,
@@ -328,7 +468,32 @@ static void spacemit_gpio_irq_print_chip(struct irq_data *data, struct seq_file 
 		seq_printf(p, "%s-%d", dev_name(gb->sg->dev), spacemit_gpio_bank_index(gb));
 }
 
-static struct irq_chip spacemit_gpio_chip = {
+static int spacemit_gpio_irq_set_wake(struct irq_data *d, unsigned int on)
+{
+	u32 bit;
+	struct spacemit_gpio_bank *gb = spacemit_gpio_irqd_to_bank(d, &bit);
+	struct spacemit_gpio *sg = gb->sg;
+	int ret;
+
+	/* MFPR pad wake hardware only supports edge detection. */
+	if (on && !(irqd_get_trigger_type(d) & IRQ_TYPE_EDGE_BOTH))
+		return -EINVAL;
+
+	ret = irq_set_irq_wake(sg->wake_irq, on);
+	if (ret)
+		return ret;
+
+	guard(raw_spinlock_irqsave)(&sg->wake_lock);
+
+	if (on)
+		gb->irq_wake_mask |= bit;
+	else
+		gb->irq_wake_mask &= ~bit;
+
+	return 0;
+}
+
+static const struct irq_chip spacemit_gpio_chip = {
 	.name		= "spacemit-gpio-irqchip",
 	.irq_ack	= spacemit_gpio_irq_ack,
 	.irq_mask	= spacemit_gpio_irq_mask,
@@ -336,6 +501,18 @@ static struct irq_chip spacemit_gpio_chip = {
 	.irq_set_type	= spacemit_gpio_irq_set_type,
 	.irq_print_chip	= spacemit_gpio_irq_print_chip,
 	.flags		= IRQCHIP_IMMUTABLE | IRQCHIP_SKIP_SET_WAKE,
+	GPIOCHIP_IRQ_RESOURCE_HELPERS,
+};
+
+static const struct irq_chip spacemit_gpio_wake_chip = {
+	.name		= "spacemit-gpio-wake-irqchip",
+	.irq_ack	= spacemit_gpio_irq_ack,
+	.irq_mask	= spacemit_gpio_irq_mask,
+	.irq_unmask	= spacemit_gpio_irq_unmask,
+	.irq_set_type	= spacemit_gpio_irq_set_type,
+	.irq_set_wake	= spacemit_gpio_irq_set_wake,
+	.irq_print_chip	= spacemit_gpio_irq_print_chip,
+	.flags		= IRQCHIP_IMMUTABLE,
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
@@ -440,6 +617,29 @@ static void spacemit_gpio_init_bank_hw(struct spacemit_gpio_bank *gb)
 	regmap_write(rm, gb->bank_offset + regs->gedr, 0xffffffff);
 }
 
+static void spacemit_gpio_cleanup_wake(void *data)
+{
+	struct spacemit_gpio *sg = data;
+	unsigned int i, n;
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
+		struct spacemit_gpio_bank *gb = &sg->sgb[i];
+		unsigned long wake_mask;
+
+		scoped_guard(raw_spinlock_irqsave, &sg->wake_lock) {
+			wake_mask = gb->irq_wake_mask;
+			gb->irq_wake_mask = 0;
+			gb->irq_wake_armed = 0;
+		}
+
+		for_each_set_bit(n, &wake_mask, SPACEMIT_NR_GPIOS_PER_BANK) {
+			spacemit_gpio_disarm_pad_wake(sg,
+						      i * SPACEMIT_NR_GPIOS_PER_BANK + n);
+			irq_set_irq_wake(sg->wake_irq, 0);
+		}
+	}
+}
+
 /*
  * Register one unified gpio_chip covering all banks, with chip-wide GPIO
  * numbering. Used on ACPI, where the firmware describes a single GPIO device
@@ -474,14 +674,14 @@ static int spacemit_gpio_add_unified(struct spacemit_gpio *sg, int irq)
 	girq			= &gc->irq;
 	girq->threaded		= true;
 	girq->handler		= handle_simple_irq;
-	gpio_irq_chip_set_chip(girq, &spacemit_gpio_chip);
+	gpio_irq_chip_set_chip(girq, sg->wake_irq > 0 ?
+			       &spacemit_gpio_wake_chip : &spacemit_gpio_chip);
 
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-					spacemit_gpio_irq_handler_unified,
-					IRQF_ONESHOT | IRQF_SHARED,
-					gc->label, sg);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "failed to register IRQ\n");
+	if (sg->wake_irq > 0) {
+		ret = devm_add_action_or_reset(dev, spacemit_gpio_cleanup_wake, sg);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * gpiochip_get_data() returns this for every offset; the per-offset
@@ -492,7 +692,28 @@ static int spacemit_gpio_add_unified(struct spacemit_gpio *sg, int irq)
 	 * form in gpiochip_irq_select(), and there is neither a bank to select
 	 * nor a three-cell form here.
 	 */
-	return devm_gpiochip_add_data(dev, gc, &sg->sgb[0]);
+	ret = devm_gpiochip_add_data(dev, gc, &sg->sgb[0]);
+	if (ret)
+		return ret;
+
+	ret = devm_request_threaded_irq(dev, irq, NULL,
+					spacemit_gpio_irq_handler_unified,
+					IRQF_ONESHOT | IRQF_SHARED,
+					gc->label, sg);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to register IRQ\n");
+
+	if (sg->wake_irq > 0) {
+		ret = devm_request_threaded_irq(dev, sg->wake_irq, NULL,
+						spacemit_gpio_wake_irq_handler,
+						IRQF_ONESHOT | IRQF_SHARED,
+						"spacemit-gpio-wake", sg);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to register wake IRQ\n");
+	}
+
+	return 0;
 }
 
 static int spacemit_gpio_add_bank(struct spacemit_gpio *sg,
@@ -558,7 +779,7 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 	struct clk *core_clk, *bus_clk;
 	const struct spacemit_gpio_data *data;
 	void __iomem *base;
-	int i, irq, ret;
+	int i, irq, ret, wake_irq;
 
 	sg = devm_kzalloc(dev, sizeof(*sg), GFP_KERNEL);
 	if (!sg)
@@ -566,6 +787,11 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 
 	sg->dev = dev;
 	sg->unified = has_acpi_companion(dev);
+	raw_spin_lock_init(&sg->wake_lock);
+	ret = devm_mutex_init(dev, &sg->dispatch_lock);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, sg);
 
 	data = device_get_match_data(dev);
 	if (!data)
@@ -602,23 +828,47 @@ static int spacemit_gpio_probe(struct platform_device *pdev)
 				     "Failed to init gpio regmap\n");
 
 	if (has_acpi_companion(dev)) {
+		struct resource *res;
+
 		/*
-		 * The edge-detect register window is currently unused by this
-		 * driver; treat it as optional so firmware that omits it does
-		 * not prevent probe from succeeding.
+		 * The edge-detect and MFPR windows plus the secondary wake IRQ
+		 * are optional so older firmware that omits them still probes.
 		 */
-		base = devm_platform_ioremap_resource(pdev, 1);
-		if (!IS_ERR(base)) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		if (res) {
+			base = devm_ioremap_resource(dev, res);
+			if (IS_ERR(base))
+				return dev_err_probe(dev, PTR_ERR(base),
+						     "Failed to ioremap gpio edge registers\n");
+
 			sg->rm_gpio_edge = devm_regmap_init_mmio(dev, base,
 								 &spacemit_gpio_regmap_config);
 			if (IS_ERR(sg->rm_gpio_edge))
 				return dev_err_probe(dev, PTR_ERR(sg->rm_gpio_edge),
 						     "Failed to init gpio edge regmap\n");
-		} else if (PTR_ERR(base) != -ENOENT) {
-			return dev_err_probe(dev, PTR_ERR(base),
-					     "Failed to ioremap gpio edge registers\n");
-		} else {
-			dev_dbg(dev, "No gpio edge MMIO resource, ignoring\n");
+		}
+
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
+		if (res) {
+			base = devm_ioremap_resource(dev, res);
+			if (IS_ERR(base))
+				return dev_err_probe(dev, PTR_ERR(base),
+						     "Failed to ioremap mfpr registers\n");
+
+			sg->rm_mfpr = devm_regmap_init_mmio(dev, base,
+							    &spacemit_gpio_regmap_config);
+			if (IS_ERR(sg->rm_mfpr))
+				return dev_err_probe(dev, PTR_ERR(sg->rm_mfpr),
+						     "Failed to init mfpr regmap\n");
+		}
+
+		if (sg->rm_gpio_edge && sg->rm_mfpr) {
+			wake_irq = platform_get_irq_optional(pdev, 1);
+
+			if (wake_irq < 0 && wake_irq != -ENXIO)
+				return wake_irq;
+			if (wake_irq > 0)
+				sg->wake_irq = wake_irq;
 		}
 	} else {
 		sg->rm_gpio_edge = syscon_regmap_lookup_by_phandle(np, "syscon-gpio-edge");
@@ -693,12 +943,93 @@ static const struct of_device_id spacemit_gpio_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, spacemit_gpio_dt_ids);
 
+/* Arm MFPR pad wake for all wake-enabled GPIO lines on system suspend. */
+static int spacemit_gpio_suspend_noirq(struct device *dev)
+{
+	struct spacemit_gpio *sg = dev_get_drvdata(dev);
+	unsigned int i, n;
+
+	if (sg->wake_irq <= 0)
+		return 0;
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
+		const struct spacemit_gpio_reg_offsets *regs = sg->data->reg_offsets;
+		struct spacemit_gpio_bank *gb = &sg->sgb[i];
+		unsigned long wake_mask;
+
+		guard(raw_spinlock_irqsave)(&sg->wake_lock);
+		wake_mask = gb->irq_wake_mask &
+			    (gb->irq_rising_edge | gb->irq_falling_edge);
+		gb->irq_wake_armed = wake_mask;
+		if (!wake_mask)
+			continue;
+
+		/*
+		 * Disable normal GPIO edge latching before arming MFPR pad
+		 * wake so both edge detectors are never enabled together.
+		 */
+		regmap_write(sg->rm_gpio, gb->bank_offset + regs->gcrer, wake_mask);
+		regmap_write(sg->rm_gpio, gb->bank_offset + regs->gcfer, wake_mask);
+
+		for_each_set_bit(n, &wake_mask, SPACEMIT_NR_GPIOS_PER_BANK) {
+			u32 bit = BIT(n);
+
+			spacemit_gpio_arm_pad_wake(sg,
+						   i * SPACEMIT_NR_GPIOS_PER_BANK + n,
+						   gb->irq_rising_edge & bit,
+						   gb->irq_falling_edge & bit);
+		}
+	}
+
+	return 0;
+}
+
+/* Drain pending wake events and disarm MFPR pad wake latches on resume. */
+static int spacemit_gpio_resume_early(struct device *dev)
+{
+	struct spacemit_gpio *sg = dev_get_drvdata(dev);
+	unsigned int i, n;
+
+	if (sg->wake_irq <= 0)
+		return 0;
+
+	/*
+	 * Drain any latched wake event that has not yet entered the threaded
+	 * wake_irq handler, then wait for any in-flight handler to finish.
+	 */
+	spacemit_gpio_process_pad_wake(sg);
+	synchronize_irq(sg->wake_irq);
+
+	for (i = 0; i < SPACEMIT_NR_BANKS; i++) {
+		struct spacemit_gpio_bank *gb = &sg->sgb[i];
+		unsigned long armed;
+
+		guard(raw_spinlock_irqsave)(&sg->wake_lock);
+		armed = gb->irq_wake_armed;
+		gb->irq_wake_armed = 0;
+
+		for_each_set_bit(n, &armed, SPACEMIT_NR_GPIOS_PER_BANK) {
+			spacemit_gpio_disarm_pad_wake(sg,
+						      i * SPACEMIT_NR_GPIOS_PER_BANK + n);
+			spacemit_gpio_restore_bank_edge(gb, BIT(n));
+		}
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops spacemit_gpio_pm_ops = {
+	.suspend_noirq = pm_sleep_ptr(spacemit_gpio_suspend_noirq),
+	.resume_early = pm_sleep_ptr(spacemit_gpio_resume_early),
+};
+
 static struct platform_driver spacemit_gpio_driver = {
 	.probe		= spacemit_gpio_probe,
 	.driver		= {
 		.name	= "spacemit-gpio",
 		.of_match_table = spacemit_gpio_dt_ids,
 		.acpi_match_table = ACPI_PTR(spacemit_gpio_acpi_match),
+		.pm = pm_sleep_ptr(&spacemit_gpio_pm_ops),
 	},
 };
 module_platform_driver(spacemit_gpio_driver);
