@@ -65,11 +65,11 @@ static irqreturn_t monitor_wakeup_detect(int irq, void *arg)
 	pm_wakeup_event(monitor->dev, 0);
 
 	if (!state && monitor->report_event) {
-		input_report_switch(monitor->input, KEY_POWER, PWRKEY_PRESSED);
+		input_report_key(monitor->input, KEY_POWER, PWRKEY_PRESSED);
 	 	input_sync(monitor->input);
 		monitor->fall_triggered = PWRKEY_FALL_TRIGGERED;
 	} else if (state && monitor->fall_triggered) {
-		input_report_switch(monitor->input, KEY_POWER, PWRKEY_RELEASED);
+		input_report_key(monitor->input, KEY_POWER, PWRKEY_RELEASED);
 	 	input_sync(monitor->input);
 		monitor->fall_triggered = PWRKEY_FALL_CLEARED;
 	}
@@ -111,10 +111,10 @@ static int spacemit_pwrkey_monitor_probe(struct platform_device *pdev)
 	if (monitor->wakeup_irq < 0)
 		return dev_err_probe(&pdev->dev, monitor->wakeup_irq, "Get irq failed\n");
 
-	error = devm_request_irq(&pdev->dev, monitor->wakeup_irq,
-				 monitor_wakeup_detect, IRQF_ONESHOT,
-				 "monitor-detect", (void *)monitor);
-	if (error)
+	error = devm_request_any_context_irq(&pdev->dev, monitor->wakeup_irq,
+					     monitor_wakeup_detect, IRQF_ONESHOT,
+					     "monitor-detect", (void *)monitor);
+	if (error < 0)
 		return dev_err_probe(&pdev->dev, error,
 				     "request monitor pinctrl dectect failed:%d\n", error);
 
