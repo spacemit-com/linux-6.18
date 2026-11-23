@@ -9,7 +9,6 @@
 #include "k3-dp1.dtsi"
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
-#include <dt-bindings/input/cros-ec-keyboard.h>
 
 / {
 	cpus: cpus {
@@ -660,16 +659,6 @@
 		cros_ec_pwm: pwm {
 			compatible = "google,cros-ec-pwm";
 			#pwm-cells = <1>;
-		};
-
-		keyboard {
-			compatible = "google,cros-ec-keyb";
-			keypad,num-rows = <8>;
-			keypad,num-columns = <16>;
-			linux,keymap = <
-					CROS_STD_TOP_ROW_KEYMAP
-					CROS_STD_MAIN_KEYMAP
-			>;
 		};
 	};
 };
