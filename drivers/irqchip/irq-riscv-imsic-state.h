@@ -26,8 +26,9 @@ struct imsic_vector {
 	 * consecutive, naturally aligned local IDs on one CPU. The device
 	 * has a single MSI message for the whole group and derives the
 	 * message data of the N-th interrupt from "group base data + N",
-	 * so all members of a group must stay on the CPU they were
-	 * allocated on. group_size <= 1 means the vector is standalone.
+	 * so all members of a group must always reside on the same CPU.
+	 * The group moves as a whole, it is never split across CPUs.
+	 * group_size <= 1 means the vector is standalone.
 	 */
 	unsigned int				group_size;
 	unsigned int				group_base;
@@ -67,6 +68,15 @@ struct imsic_priv {
 	raw_spinlock_t				matrix_lock;
 	struct irq_matrix			*matrix;
 
+	/*
+	 * Serializes affinity changes of IMSIC vectors. The members of a
+	 * Multi-MSI group share a single MSI message, so an affinity change
+	 * triggered by one member has to be serialized against affinity
+	 * changes of the other members as well as against CPU hotplug
+	 * migrating the group.
+	 */
+	raw_spinlock_t				affinity_lock;
+
 	/* IRQ domains (created by platform driver) */
 	struct irq_domain			*base_domain;
 };
@@ -102,6 +112,7 @@ static inline struct imsic_vector *imsic_vector_get_move(struct imsic_vector *ve
 	return READ_ONCE(vec->move_prev);
 }
 
+bool imsic_vector_try_complete_move(struct imsic_vector *vec);
 void imsic_vector_force_move_cleanup(struct imsic_vector *vec);
 void imsic_vector_move(struct imsic_vector *old_vec, struct imsic_vector *new_vec);
 
