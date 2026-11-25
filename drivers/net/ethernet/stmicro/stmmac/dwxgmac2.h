@@ -456,7 +456,7 @@
 #define XGMAC_TDES3_VT			GENMASK(15, 0)
 #define XGMAC_TDES3_FL			GENMASK(14, 0)
 #define XGMAC_RDES2_HL			GENMASK(9, 0)
-#define XGMAC_RDES3_OWN			BIT(31)
+#define XGMAC_RDES3_OWN			((u32)BIT(31)) /* silence sparse */
 #define XGMAC_RDES3_CTXT		BIT(30)
 #define XGMAC_RDES3_IOC			BIT(30)
 #define XGMAC_RDES3_LD			BIT(28)
