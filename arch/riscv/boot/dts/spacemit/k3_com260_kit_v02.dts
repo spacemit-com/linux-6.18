@@ -47,6 +47,13 @@
 			power-source = <1800>;
 		};
 	};
+
+	/* BT reset is wired to GPIO60 on this baseboard, not GPIO57 */
+	bt-reset-cfg {
+		bt-reset-pins {
+			pinmux = <K3_PADCONF(60, 0)>;
+		};
+	};
 };
 
 /* Override dtsi default voltages */
@@ -193,4 +200,10 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&rcan2_0_cfg>;
 	status = "okay";
+};
+
+&usb2_host {
+	bluetooth@1 {
+		reset-gpios = <&gpio 1 28 GPIO_ACTIVE_HIGH>;
+	};
 };
