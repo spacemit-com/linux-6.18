@@ -964,12 +964,20 @@ static int mmp_pdma_terminate_all(struct dma_chan *dchan)
 	return 0;
 }
 
-static unsigned int mmp_pdma_residue(struct mmp_pdma_chan *chan,
-				     dma_cookie_t cookie)
+/*
+ * Caller must hold chan->desc_lock.
+ *
+ * chan->phy is cleared by mmp_pdma_free_phy(), which is reachable from
+ * start_pending_queue() while dma_do_tasklet() already holds desc_lock.
+ * The phy check and the MMIO readout below therefore have to be done
+ * under the same lock as the chain_running walk, otherwise they can
+ * race with the tasklet and dereference a stale or NULL chan->phy.
+ */
+static unsigned int __mmp_pdma_residue_locked(struct mmp_pdma_chan *chan,
+					      dma_cookie_t cookie)
 {
 	struct mmp_pdma_desc_sw *sw;
 	struct mmp_pdma_device *pdev = to_mmp_pdma_dev(chan->chan.device);
-	unsigned long flags;
 	u64 curr;
 	u32 residue = 0;
 	bool passed = false;
@@ -986,8 +994,6 @@ static unsigned int mmp_pdma_residue(struct mmp_pdma_chan *chan,
 		curr = pdev->ops->read_dst_addr(chan->phy);
 	else
 		curr = pdev->ops->read_src_addr(chan->phy);
-
-	spin_lock_irqsave(&chan->desc_lock, flags);
 
 	list_for_each_entry(sw, &chan->chain_running, node) {
 		u64 start, end;
@@ -1033,7 +1039,6 @@ static unsigned int mmp_pdma_residue(struct mmp_pdma_chan *chan,
 			continue;
 
 		if (sw->async_tx.cookie == cookie) {
-			spin_unlock_irqrestore(&chan->desc_lock, flags);
 			return residue;
 		} else {
 			residue = 0;
@@ -1041,9 +1046,20 @@ static unsigned int mmp_pdma_residue(struct mmp_pdma_chan *chan,
 		}
 	}
 
+	/* We should only get here in case of cyclic transactions */
+	return residue;
+}
+
+static unsigned int mmp_pdma_residue(struct mmp_pdma_chan *chan,
+				     dma_cookie_t cookie)
+{
+	unsigned long flags;
+	unsigned int residue;
+
+	spin_lock_irqsave(&chan->desc_lock, flags);
+	residue = __mmp_pdma_residue_locked(chan, cookie);
 	spin_unlock_irqrestore(&chan->desc_lock, flags);
 
-	/* We should only get here in case of cyclic transactions */
 	return residue;
 }
 
@@ -1053,13 +1069,10 @@ static enum dma_status mmp_pdma_tx_status(struct dma_chan *dchan,
 {
 	struct mmp_pdma_chan *chan = to_mmp_pdma_chan(dchan);
 	enum dma_status ret;
-	unsigned long flags;
 
-	spin_lock_irqsave(&chan->desc_lock, flags);
 	ret = dma_cookie_status(dchan, cookie, txstate);
 	if (likely(ret != DMA_ERROR))
 		dma_set_residue(txstate, mmp_pdma_residue(chan, cookie));
-	spin_unlock_irqrestore(&chan->desc_lock, flags);
 
 	return ret;
 }
@@ -1107,7 +1120,7 @@ static void dma_do_tasklet(struct tasklet_struct *t)
 	list_for_each_entry(desc, &chan->chain_running, node) {
 		if (desc->desc.dcmd & DCMD_ENDIRQEN) {
 			chan->bytes_residue =
-				mmp_pdma_residue(chan, desc->async_tx.cookie);
+				__mmp_pdma_residue_locked(chan, desc->async_tx.cookie);
 			break;
 		}
 	}
