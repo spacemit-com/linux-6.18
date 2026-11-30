@@ -1138,6 +1138,7 @@ static void fusb301_remove(struct i2c_client *client)
 {
 	struct fusb301_chip *chip = i2c_get_clientdata(client);
 
+	devm_free_irq(chip->dev, chip->irq, chip);
 	cancel_delayed_work_sync(&chip->twork);
 	cancel_work_sync(&chip->dwork);
 	destroy_workqueue(chip->cc_wq);
