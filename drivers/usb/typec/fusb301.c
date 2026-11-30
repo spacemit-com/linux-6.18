@@ -1108,6 +1108,12 @@ static int fusb301_probe(struct i2c_client *client)
 		goto destroy_workqueue;
 	}
 
+	ret = fusb301_reset_device(chip);
+	if (ret) {
+		dev_err(cdev, "failed to initialize\n");
+		goto destroy_workqueue;
+	}
+
 	ret = devm_request_threaded_irq(chip->dev, chip->irq, NULL,
 					fusb301_irq_handler,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_SUSPEND,
@@ -1115,12 +1121,6 @@ static int fusb301_probe(struct i2c_client *client)
 	if (ret) {
 		dev_err(cdev, "fail to request IRQ %d: %d\n",
 			chip->irq, ret);
-		goto destroy_workqueue;
-	}
-
-	ret = fusb301_reset_device(chip);
-	if (ret) {
-		dev_err(cdev, "failed to initialize\n");
 		goto destroy_workqueue;
 	}
 
