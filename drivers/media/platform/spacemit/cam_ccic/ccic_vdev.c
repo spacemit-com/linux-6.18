@@ -611,7 +611,7 @@ static int cvdev_config_path(struct ccic_vnode *sc_vnode,
 }
 
 /*
- * Map a raw Bayer media-bus code to its sample width, for the
+ * Map a raw Bayer or YUV422 media-bus code to its sample width, for the
  * V4L2_CID_PIXEL_RATE fallback mul in v4l2_get_link_freq() below.
  * Returns 0 for anything else, which simply disables that fallback.
  */
@@ -633,6 +633,10 @@ static unsigned int cvdev_mbus_code_bpp(u32 code)
 	case MEDIA_BUS_FMT_SGRBG12_1X12:
 	case MEDIA_BUS_FMT_SRGGB12_1X12:
 		return 12;
+	case MEDIA_BUS_FMT_UYVY8_2X8:
+	case MEDIA_BUS_FMT_YUYV8_2X8:
+	case MEDIA_BUS_FMT_YVYU8_2X8:
+		return 16;
 	default:
 		return 0;
 	}
@@ -743,6 +747,96 @@ static int cvdev_ensure_path_configured(struct ccic_vnode *sc_vnode)
 	return cvdev_config_default_path(sc_vnode);
 }
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/*
+ * Ask the sensor which mode it will stream in and program the DMA geometry
+ * from that answer instead of from the application request alone: a sensor
+ * that only offers 1080p would otherwise leave the DMA window sized for 4K.
+ *
+ * A sensor whose active bus format has a different sample width than the
+ * requested memory format is left alone. Those modes (the ov5647 RAW8
+ * 800x640 one, for instance) are driven through private sensor ioctls and the
+ * subdev still reports its default mode. A streaming or missing sensor
+ * leaves the request untouched as well, so this never fails an S_FMT.
+ *
+ * The caller holds sc_vnode->mlock.
+ */
+static void cvdev_sensor_negotiate(struct ccic_vnode *sc_vnode,
+				   struct v4l2_format *f, int bit_depth)
+{
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	struct v4l2_subdev_format sfmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_subdev_format orig;
+	struct ccic_async_connection *conn;
+	struct v4l2_subdev *sensor_sd;
+	unsigned int sensor_bpp;
+	int pad, ret;
+
+	mutex_lock(&ccic_dev->sensor_stream_lock);
+	/* The sensor mode is fixed while any path streams from it. */
+	if (ccic_dev->sensor_stream_count)
+		goto out_stream_unlock;
+
+	mutex_lock(&ccic_dev->sensor_lock);
+	sensor_sd = ccic_dev->sensor_sd;
+	conn = ccic_dev->sensor_conn;
+	if (!sensor_sd || !conn) {
+		dev_dbg(ccic_dev->dev, "%s(%s) no bound sensor subdev\n",
+			__func__, sc_vnode->name);
+		goto out_sensor_unlock;
+	}
+
+	pad = media_entity_get_fwnode_pad(&sensor_sd->entity,
+					  conn->asc.match.fwnode,
+					  MEDIA_PAD_FL_SOURCE);
+	if (pad < 0)
+		goto out_sensor_unlock;
+
+	sfmt.pad = pad;
+	if (v4l2_subdev_call(sensor_sd, pad, get_fmt, NULL, &sfmt))
+		goto out_sensor_unlock;
+
+	sensor_bpp = cvdev_mbus_code_bpp(sfmt.format.code);
+	if (!sensor_bpp || sensor_bpp != bit_depth)
+		goto out_sensor_unlock;
+
+	orig = sfmt;
+	sfmt.format.width = f->fmt.pix_mp.width;
+	sfmt.format.height = f->fmt.pix_mp.height;
+	ret = v4l2_subdev_call(sensor_sd, pad, set_fmt, NULL, &sfmt);
+	if (ret) {
+		dev_warn(ccic_dev->dev,
+			 "%s(%s) sensor set_fmt(%ux%u) failed: %d\n",
+			 __func__, sc_vnode->name, sfmt.format.width,
+			 sfmt.format.height, ret);
+		goto out_sensor_unlock;
+	}
+
+	/* The DMA is set up for the old code, so put the old mode back. */
+	if (sfmt.format.code != orig.format.code) {
+		dev_warn(ccic_dev->dev,
+			 "%s(%s) sensor changed code 0x%x to 0x%x, keep the old mode\n",
+			 __func__, sc_vnode->name, orig.format.code,
+			 sfmt.format.code);
+		v4l2_subdev_call(sensor_sd, pad, set_fmt, NULL, &orig);
+		goto out_sensor_unlock;
+	}
+
+	f->fmt.pix_mp.width = sfmt.format.width;
+	f->fmt.pix_mp.height = sfmt.format.height;
+
+	/* Recompute lanes and link rate for the new sensor mode. */
+	if (sfmt.format.width != sc_vnode->cur_fmt.fmt.pix_mp.width ||
+	    sfmt.format.height != sc_vnode->cur_fmt.fmt.pix_mp.height)
+		sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
+
+out_sensor_unlock:
+	mutex_unlock(&ccic_dev->sensor_lock);
+out_stream_unlock:
+	mutex_unlock(&ccic_dev->sensor_stream_lock);
+}
+#endif /* CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION */
+
 static void cvdev_return_all_buffers(struct ccic_vnode *sc_vnode,
 				     enum vb2_buffer_state state);
 
@@ -765,8 +859,15 @@ static int cvdev_sensor_stream_get(struct ccic_vnode *sc_vnode)
 	}
 
 	if (!ccic_dev->sensor_stream_count) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* As on K1, the CCIC IRQ is unmasked only while a path streams. */
+		ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 1);
+#endif
 		ret = v4l2_subdev_call(sensor_sd, video, s_stream, 1);
 		if (ret && ret != -ENOIOCTLCMD) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 0);
+#endif
 			dev_err(dev, "%s(%s) sensor stream on failed ret=%d\n",
 				__func__, sc_vnode->name, ret);
 			mutex_unlock(&ccic_dev->sensor_stream_lock);
@@ -801,8 +902,13 @@ static void cvdev_sensor_stream_put(struct ccic_vnode *sc_vnode)
 	}
 
 	ccic_dev->sensor_stream_count--;
-	if (!ccic_dev->sensor_stream_count)
+	if (!ccic_dev->sensor_stream_count) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Mask first, so the sensor power off is not reported as errors. */
+		ccic_dev->ctrl->ops->irq_mask(ccic_dev->ctrl, 0);
+#endif
 		v4l2_subdev_call(sensor_sd, video, s_stream, 0);
+	}
 	mutex_unlock(&ccic_dev->sensor_stream_lock);
 }
 
@@ -886,8 +992,27 @@ static uint32_t cvdev_fill_trans_tab_by_sg(uint32_t *tt_base, struct sg_table *s
 		}
 		end_addr = ((sg_phys(sg) + temp_offset + 0xfff) >> 12) << 12;
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/*
+		 * Added: the table is filled from sg_phys(). A page that swiotlb
+		 * bounced would be written by the hardware and then overwritten by
+		 * its stale bounce copy at DQBUF, and an address the entry cannot
+		 * hold would alias low memory, so refuse both.
+		 */
+		if (sg_dma_address(sg) != sg_phys(sg) ||
+		    end_addr > BIT_ULL(CCIC_DMMU_PA_BITS)) {
+			pr_err_ratelimited("ccic: sg%d phys 0x%llx dma 0x%llx not usable by the DMMU\n",
+					   i, (u64)sg_phys(sg), (u64)sg_dma_address(sg));
+			return 0;
+		}
+#endif
 		for (dmad = start_addr; dmad < end_addr; dmad += 0x1000) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/* Original code, replaced by: the entry takes CCIC_DMMU_PA_BITS, the old mask cut it to 34 bits. */
+			tt_base[tt_size++] = (dmad >> 12) & CCIC_DMMU_PFN_MASK;
+#else
 			tt_base[tt_size++] = (dmad >> 12) & 0x3fffff;
+#endif
 		}
 
 		if (temp_length >= length)
@@ -930,6 +1055,106 @@ dma_addr_t vb2_buf_paddr(struct vb2_buffer *vb, unsigned int plane_no)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/*
+ * Minimum CSI EOF count before the first DMA target is published.
+ * xc7160 at 25 fps gives an 80 ms budget per frame; two frames means
+ * we skip the sensor's startup transient before we start capturing.
+ */
+#define CVDEV_EOF_SETTLE_COUNT 2
+/* Longest we will wait for CVDEV_EOF_SETTLE_COUNT frames (ms). */
+#define CVDEV_EOF_SETTLE_TIMEOUT_MS 1000
+
+static int cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
+	struct ccic_dma *ccic_dma = get_ccic_dma();
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	struct device *dev = ccic_dev->dev;
+	struct ccic_vbuffer *sc_vb = NULL;
+	unsigned int eof_before;
+	int ret = 0;
+
+	pr_debug("%s(%s)", __func__, sc_vnode->name);
+	sc_vnode->total_frm = 0;
+	sc_vnode->sw_err_frm = 0;
+	sc_vnode->hw_err_frm = 0;
+	sc_vnode->ok_frm = 0;
+	sc_vnode->frame_id = 0;
+
+	ret = cvdev_ensure_path_configured(sc_vnode);
+	if (ret)
+		goto err_return_buffers;
+
+	/*
+	 * Open the sensor first so its frames flow before we give the DMA
+	 * its first target. We wait for CVDEV_EOF_SETTLE_COUNT CSI frames to
+	 * complete, which guarantees the data lane is stable and the sensor
+	 * has committed to its programmed mode. The count is sampled only
+	 * once the sensor has started: frames that end while it starts up
+	 * are not stable, and counting them let the first DMA frame fail.
+	 */
+	ret = cvdev_sensor_stream_get(sc_vnode);
+	if (ret)
+		goto err_return_buffers;
+
+	/*
+	 * No frame end means the CSI link did not come up. Fail STREAMON so
+	 * the application sees the error now instead of waiting for frames
+	 * that will never arrive.
+	 */
+	eof_before = atomic_read(&ccic_dev->observed_eof);
+	if (!wait_event_timeout(ccic_dev->frame_wait,
+			(unsigned int)(atomic_read(&ccic_dev->observed_eof) -
+				       eof_before) >= CVDEV_EOF_SETTLE_COUNT,
+			msecs_to_jiffies(CVDEV_EOF_SETTLE_TIMEOUT_MS))) {
+		dev_err(dev, "%s no CSI frame end within %u ms, stream on failed\n",
+			sc_vnode->name, CVDEV_EOF_SETTLE_TIMEOUT_MS);
+		ret = -EIO;
+		goto err_sensor_put;
+	}
+
+	ret = ccic_dma_ch_irq_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	if (ret < 0) {
+		dev_err(dev, "%s(%s) ccic_dma_ch_irq_enable failed ret=%d\n",
+			__func__, sc_vnode->name, ret);
+		goto err_sensor_put;
+	}
+	ret = ccic_dma_ch_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	if (ret < 0) {
+		dev_err(dev, "%s(%s) ccic_dma_ch_enable failed ret=%d\n",
+			__func__, sc_vnode->name, ret);
+		ccic_dma_ch_irq_enable(ccic_dma, sc_vnode->dma_ctx.dma_ch, 0);
+		goto err_sensor_put;
+	}
+
+	ret = cvdev_dq_idle_vbuffer(sc_vnode, &sc_vb);
+	if (ret) {
+		dev_info(dev, "%s(%s) no initial buffer available\n",
+			 __func__, sc_vnode->name);
+	} else {
+		cvdev_q_busy_vbuffer(sc_vnode, sc_vb);
+	}
+	if (sc_vb) {
+		ccic_update_dma_addr(sc_vnode, sc_vb, 0);
+		ccic_dma_ch_shadow_ready(ccic_dma, sc_vnode->dma_ctx.dma_ch, 1);
+	}
+	sc_vnode->is_streaming = 1;
+	return 0;
+
+err_sensor_put:
+	cvdev_sensor_stream_put(sc_vnode);
+err_return_buffers:
+	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_QUEUED);
+	/*
+	 * The CSI setup is lost once the last user closes the node and the
+	 * CCIC clocks are gated, so configure the path again on the next
+	 * start, as after a normal stop.
+	 */
+	sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
+	return ret;
+}
+#else
 static int cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
@@ -984,7 +1209,169 @@ err_return_buffers:
 	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
+#endif
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/* Upper bound for the targets already handed to the DMA to finish. */
+#define CVDEV_STOP_DRAIN_MS 500
+/*
+ * No CSI EOF for this many frame intervals, and at least
+ * CVDEV_STOP_IDLE_MIN_MS, means the sensor has stopped sending.
+ */
+#define CVDEV_STOP_IDLE_FRAMES 2
+#define CVDEV_STOP_IDLE_MIN_MS 100
+
+/* True once every target handed to the DMA has completed or failed. */
+static bool cvdev_busy_targets_done(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_vbuffer *pos = NULL;
+	unsigned long flags = 0;
+	bool done = true;
+
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_for_each_entry(pos, &sc_vnode->busy_list, list_entry) {
+		if (!(pos->flags & (BUF_FLAG_DONE_TOUCH | BUF_FLAG_HW_ERR |
+				    BUF_FLAG_SW_ERR))) {
+			done = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	return done;
+}
+
+/*
+ * A tasklet owns its work item until it returns it to the idle list, so
+ * wait for every tasklet of this vnode before the buffers are returned.
+ */
+static void cvdev_kill_dma_tasklets(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_dma_context *dma_ctx = &sc_vnode->dma_ctx;
+	struct ccic_dma_work_struct *works[CCIC_DMA_WORK_MAX_CNT];
+	struct ccic_dma_work_struct *work = NULL;
+	unsigned int count = 0;
+	unsigned long flags = 0;
+
+	spin_lock_irqsave(&dma_ctx->slock, flags);
+	list_for_each_entry(work, &dma_ctx->dma_work_idle_list, idle_list_entry) {
+		if (count < ARRAY_SIZE(works))
+			works[count++] = work;
+	}
+	list_for_each_entry(work, &dma_ctx->dma_work_busy_list, busy_list_entry) {
+		if (count < ARRAY_SIZE(works))
+			works[count++] = work;
+	}
+	spin_unlock_irqrestore(&dma_ctx->slock, flags);
+
+	while (count)
+		tasklet_kill(&works[--count]->dma_tasklet);
+}
+
+/* Jiffies until the CSI link has been idle long enough, 0 once it has. */
+static unsigned long cvdev_csi_idle_left(struct ccic_dev *ccic_dev)
+{
+	s64 idle_ms = CVDEV_STOP_IDLE_FRAMES *
+		      ktime_to_ms(READ_ONCE(ccic_dev->eof_interval));
+	s64 quiet_ms = ktime_ms_delta(ktime_get(),
+				      READ_ONCE(ccic_dev->last_eof));
+
+	idle_ms = max_t(s64, idle_ms, CVDEV_STOP_IDLE_MIN_MS);
+	if (quiet_ms >= idle_ms)
+		return 0;
+	return msecs_to_jiffies(idle_ms - quiet_ms);
+}
+
+/*
+ * Wait for the targets already handed to the DMA, but only while the
+ * sensor still sends frames. A sensor stopped before STREAMOFF, as
+ * csi-test does, never ends the frame in flight, so its target cannot
+ * complete and there is nothing left to wait for.
+ */
+static void cvdev_drain_dma_targets(struct ccic_vnode *sc_vnode)
+{
+	struct ccic_dev *ccic_dev = sc_vnode->ccic_dev;
+	unsigned long deadline = jiffies + msecs_to_jiffies(CVDEV_STOP_DRAIN_MS);
+	unsigned long idle_left;
+	long left;
+
+	while (!cvdev_busy_targets_done(sc_vnode)) {
+		idle_left = cvdev_csi_idle_left(ccic_dev);
+		if (!idle_left) {
+			dev_dbg(ccic_dev->dev,
+				"%s CSI link idle, not waiting for DMA targets\n",
+				sc_vnode->name);
+			return;
+		}
+		left = (long)(deadline - jiffies);
+		if (left <= 0) {
+			dev_warn(ccic_dev->dev,
+				 "%s DMA targets not finished in %u ms, stopping anyway\n",
+				 sc_vnode->name, CVDEV_STOP_DRAIN_MS);
+			return;
+		}
+		wait_event_timeout(sc_vnode->waitq_head,
+				   cvdev_busy_targets_done(sc_vnode),
+				   min_t(unsigned long, idle_left, left));
+	}
+}
+
+/*
+ * Stop the channel only after the targets it already owns are written:
+ * disabling it mid-frame leaves outstanding writes behind. The wait is
+ * uninterruptible and bounded, so a pending signal cannot skip it.
+ */
+static void cvdev_stop_streaming(struct vb2_queue *q)
+{
+	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
+	struct ccic_dma *ccic_dma = get_ccic_dma();
+	unsigned int dma_ch = sc_vnode->dma_ctx.dma_ch;
+	unsigned long flags = 0;
+	LIST_HEAD(held_list);
+
+	pr_debug("%s(%s) enter", __func__, sc_vnode->name);
+
+	pr_notice("%s total_frm(%u) sw_err_frm(%u) hw_err_frm(%u) ok_frm(%u)\n",
+			sc_vnode->name, sc_vnode->total_frm, sc_vnode->sw_err_frm, sc_vnode->hw_err_frm, sc_vnode->ok_frm);
+
+	/*
+	 * The DMA IRQ publishes the next target from queued_list at each SOF.
+	 * Hold those buffers back; QBUF cannot add more while mlock is held.
+	 * The IRQ sync lets a handler that already took one finish moving it
+	 * to busy_list, so the wait below sees it.
+	 */
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_splice_init(&sc_vnode->queued_list, &held_list);
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	synchronize_irq(ccic_dma->irq);
+
+	cvdev_drain_dma_targets(sc_vnode);
+
+	ccic_dma_ch_shadow_ready(ccic_dma, dma_ch, 0);
+	ccic_dma_ch_enable(ccic_dma, dma_ch, 0);
+	ccic_dma_ch_irq_enable(ccic_dma, dma_ch, 0);
+	/* Read back so the writes above have landed before the IRQ sync. */
+	ccic_dma_get_irq0(ccic_dma);
+
+	spin_lock_irqsave(&sc_vnode->waitq_head.lock, flags);
+	sc_vnode->in_streamoff = 1;
+	spin_unlock_irqrestore(&sc_vnode->waitq_head.lock, flags);
+	synchronize_irq(ccic_dma->irq);
+	cvdev_kill_dma_tasklets(sc_vnode);
+	cvdev_sensor_stream_put(sc_vnode);
+
+	sc_vnode->is_streaming = 0;
+	/* queued_buf_cnt was never changed for the held buffers. */
+	spin_lock_irqsave(&sc_vnode->slock, flags);
+	list_splice(&held_list, &sc_vnode->queued_list);
+	spin_unlock_irqrestore(&sc_vnode->slock, flags);
+	cvdev_return_all_buffers(sc_vnode, VB2_BUF_STATE_ERROR);
+	sc_vnode->dma_ctx.dma_ch = MAX_CCIC_DMA_CNT;
+	spin_lock_irqsave(&sc_vnode->waitq_head.lock, flags);
+	sc_vnode->in_streamoff = 0;
+	spin_unlock_irqrestore(&sc_vnode->waitq_head.lock, flags);
+	pr_debug("%s(%s) leave", __func__, sc_vnode->name);
+}
+#else
 static void cvdev_stop_streaming(struct vb2_queue *q)
 {
 	struct ccic_vnode *sc_vnode = container_of(q, struct ccic_vnode, buf_queue);
@@ -1013,6 +1400,7 @@ static void cvdev_stop_streaming(struct vb2_queue *q)
 	spin_unlock_irqrestore(&(sc_vnode->waitq_head.lock), flags);
 	pr_debug("%s(%s) leave", __func__, sc_vnode->name);
 }
+#endif
 
 static void cvdev_buf_queue(struct vb2_buffer *vb)
 {
@@ -1203,12 +1591,15 @@ static int cvdev_vidioc_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 		return -EINVAL;
 
 	if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-		if (b->memory != V4L2_MEMORY_MMAP)
+		if (b->memory == V4L2_MEMORY_MMAP)
+			plane.m.mem_offset = b->m.offset;
+		else if (b->memory == V4L2_MEMORY_DMABUF)
+			plane.m.fd = b->m.fd;
+		else
 			return -EINVAL;
 		plane.bytesused = b->bytesused;
 		plane.length = b->length;
 		plane.data_offset = 0;
-		plane.m.mem_offset = b->m.offset;
 		b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		b->length = 1;
 		b->m.planes = &plane;
@@ -1318,11 +1709,14 @@ static int cvdev_vidioc_prepare_buf(struct file *file, void *fh, struct v4l2_buf
 	int ret = 0;
 
 	if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-		if (b->memory != V4L2_MEMORY_MMAP)
+		if (b->memory == V4L2_MEMORY_MMAP)
+			plane.m.mem_offset = b->m.offset;
+		else if (b->memory == V4L2_MEMORY_DMABUF)
+			plane.m.fd = b->m.fd;
+		else
 			return -EINVAL;
 		plane.bytesused = b->bytesused;
 		plane.length = b->length;
-		plane.m.mem_offset = b->m.offset;
 		b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		b->length = 1;
 		b->m.planes = &plane;
@@ -1378,8 +1772,14 @@ static int cvdev_vidioc_querycap(struct file *file, void *fh, struct v4l2_capabi
 	struct ccic_vnode *sc_vnode = container_of(vnode, struct ccic_vnode, vnode);
 
 	strncpy(cap->driver, sc_vnode->name, 16);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Also report single-plane capture for single-plane V4L2 applications */
+	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#else
 	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
 	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#endif
 	return 0;
 }
 
@@ -1438,6 +1838,16 @@ static int __cvdev_vidioc_s_fmt_vid_cap_mplane(struct file *file, void *fh, stru
 			&f->fmt.pix_mp.pixelformat, f->fmt.pix_mp.pixelformat);
 		return ret;
 	}
+
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor S_FMT: size the DMA window from the mode the
+	 * sensor will stream instead of from the request alone.
+	 */
+	cvdev_sensor_negotiate(sc_vnode, f, bit_depth);
+	width = f->fmt.pix_mp.width;
+	height = f->fmt.pix_mp.height;
+#endif
 
 	ret = cvdev_ensure_path_configured(sc_vnode);
 	if (ret) {
@@ -1691,7 +2101,15 @@ static int cvdev_open(struct file *file)
 	file->private_data = fh;
 
 	ccic_ctrl->ops->clk_enable(ccic_ctrl, 1);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Original code, replaced by cvdev_sensor_stream_get(), which unmasks
+	 * the CCIC IRQ when the first path of this CCIC starts streaming:
+	 * ccic_ctrl->ops->irq_mask(ccic_ctrl, 1);
+	 */
+#else
 	ccic_ctrl->ops->irq_mask(ccic_ctrl, 1);
+#endif
 	pr_debug("open vnode(%s - %s).", sc_vnode->name, video_device_node_name(vnode));
 	return 0;
 }
@@ -1852,7 +2270,12 @@ struct ccic_vnode* cvdev_create_vnode(const char *name,
 	sc_vnode->vnode.fops = &ccic_file_operations;
 	sc_vnode->vnode.ioctl_ops = &ccic_v4l2_ioctl_ops;
 	sc_vnode->vnode.release = cvdev_release;
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Also report single-plane capture for single-plane V4L2 applications */
+	sc_vnode->vnode.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#else
 	sc_vnode->vnode.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+#endif
 	sc_vnode->vnode.v4l2_dev = v4l2_dev;
 	sc_vnode->vnode.ctrl_handler = &ccic_dev->ctrl_handler;
 	set_bit(V4L2_FL_USES_V4L2_FH, &sc_vnode->vnode.flags);

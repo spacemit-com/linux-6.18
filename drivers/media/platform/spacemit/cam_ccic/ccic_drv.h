@@ -189,6 +189,26 @@ struct ccic_dev {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct mutex sensor_lock; /* protects sensor_sd and sensor_conn */
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor struct: CSI2 PHY error ratelimit kept per CCIC,
+	 * so an error storm on one CCIC cannot mask another CCIC's interrupts.
+	 */
+	struct ratelimit_state ipe_error_rs;
+	/*
+	 * Added: EOF counter and waitqueue used by cvdev_start_streaming() to
+	 * skip the sensor startup frames before publishing the first DMA target.
+	 */
+	atomic_t observed_eof;
+	wait_queue_head_t frame_wait;
+	/*
+	 * Added: time of the last CSI EOF and its gap to the one before, so
+	 * cvdev_stop_streaming() can tell a sensor that stopped sending from
+	 * DMA targets that are still being written.
+	 */
+	ktime_t last_eof;
+	ktime_t eof_interval;
+#endif
 	struct v4l2_subdev *sensor_sd;
 	struct ccic_async_connection *sensor_conn;
 	struct mutex sensor_stream_lock;

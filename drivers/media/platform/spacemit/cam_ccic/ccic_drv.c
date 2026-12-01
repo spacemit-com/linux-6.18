@@ -70,10 +70,35 @@ static void ccic_irqmask(struct ccic_ctrl *ctrl, int on)
 {
 	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Original code, replaced by the code below: the mask was set once at
+	 * open without clearing the latched status, and "off" did nothing.
+	 * As on K1, clear the latched status before unmasking at stream on
+	 * and mask again at stream off. IRQ_CSI_EOF is used by
+	 * cvdev_start_streaming() to wait for stable frames.
+	 */
+	if (on) {
+		/* Each stream starts with a full error report budget. */
+		ratelimit_state_reset_interval(&ccic_dev->ipe_error_rs, 5 * HZ);
+		ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS | IRQ_CSI_EOF);
+		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+	} else {
+		ccic_reg_clear_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+		/* Let a running ccic_isr() finish before the sensor stops. */
+		synchronize_irq(ccic_dev->irq);
+	}
+#else
 	if (on) {
 		//ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Added: IRQ_CSI_EOF is used by cvdev_start_streaming() to wait for stable frames. */
+		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS | IRQ_CSI_EOF);
+#else
 		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, ALLIRQS);
+#endif
 	}
+#endif
 }
 
 static int ccic_config_csi2(struct ccic_dev *ccic_dev, struct mipi_csi2 *csi,
@@ -189,6 +214,10 @@ static int ccic_clk_enable(struct ccic_ctrl *ctrl, int en)
 			}
 
 			ccic_csi2idi_reset(ccic_dev, 0);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/* Added: pairs with disable_irq() in probe and power off. */
+			enable_irq(ccic_dev->irq);
+#endif
 #ifdef CONFIG_SPACEMIT_K3_CCIC_IOMMU
 			//set mmu timeout default addr
 			mmu_dev->ops->set_timeout_default_addr(mmu_dev, (uint64_t)rsvd_phy_addr);
@@ -200,6 +229,18 @@ static int ccic_clk_enable(struct ccic_ctrl *ctrl, int en)
 		mutex_lock(&ctrl->lock);
 		v = atomic_dec_return(&ctrl->usr_cnt);
 		if (v == 0) {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+			/*
+			 * Added: ccic_isr() must not touch the registers once the
+			 * clocks below are gated. An MSI already delivered is not
+			 * withdrawn by masking the device and synchronize_irq()
+			 * does not wait for it, so disable the line, which also
+			 * waits for a running handler, then mask and clear.
+			 */
+			disable_irq(ccic_dev->irq);
+			ccic_reg_write(ccic_dev, REG_IRQMASK, 0);
+			ccic_reg_write(ccic_dev, REG_IRQSTAT, ALLIRQS);
+#endif
 			ccic_csi2idi_reset(ccic_dev, 1);
 			clk_disable_unprepare(ccic_dev->axi_clk);
 			reset_control_assert(ccic_dev->isp_cibus_reset);
@@ -584,9 +625,18 @@ EXPORT_SYMBOL(ccic_ctrl_get);
 static void ipe_error_irq_handler(struct ccic_dev *ccic, u32 ipestatus,
 				  u32 csi2status)
 {
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/* Per-CCIC ratelimit, so an error storm on one CCIC cannot mask another */
+	struct ratelimit_state *rs = &ccic->ipe_error_rs;
+#else
 	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 20);
+#endif
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	if (__ratelimit(rs)) {
+#else
 	if (__ratelimit(&rs)) {
+#endif
 		pr_err("CCIC%d: interrupt status 0x%08x, csi2 status 0x%08x\n",
 		       ccic->index, ipestatus, csi2status);
 	} else {
@@ -919,6 +969,19 @@ irqreturn_t ccic_dma_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+/* Only ccic_isr() writes these, cvdev_stop_streaming() reads them. */
+static void ccic_note_eof_time(struct ccic_dev *ccic_dev)
+{
+	ktime_t now = ktime_get();
+
+	if (ccic_dev->last_eof)
+		WRITE_ONCE(ccic_dev->eof_interval,
+			   ktime_sub(now, ccic_dev->last_eof));
+	WRITE_ONCE(ccic_dev->last_eof, now);
+}
+#endif
+
 static irqreturn_t ccic_isr(int irq, void *data)
 {
 	struct ccic_dev *ccic_dev = data;
@@ -960,6 +1023,13 @@ static irqreturn_t ccic_isr(int irq, void *data)
 	}
 	if (irqs & IRQ_CSI_EOF) {
 		pr_debug("CCIC%d: IRQ_CSI_EOF\n", ccic_dev->index);
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+		/* Added: cvdev_start_streaming() waits for 2 clean frames before publishing targets. */
+		atomic_inc(&ccic_dev->observed_eof);
+		/* Added: lets cvdev_stop_streaming() spot a stopped sensor. */
+		ccic_note_eof_time(ccic_dev);
+		wake_up(&ccic_dev->frame_wait);
+#endif
 	}
 	return IRQ_HANDLED;
 }
@@ -989,6 +1059,17 @@ static int ccic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "camera: Could not allocate ccic dev\n");
 		return -ENOMEM;
 	}
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor probe: set up the per-CCIC ratelimit used by
+	 * ipe_error_irq_handler(). A zeroed state never limits, which would
+	 * leave the CSI2PHYERRS soft lockup protection inactive.
+	 */
+	ratelimit_state_init(&ccic_dev->ipe_error_rs, 5 * HZ, 20);
+	/* Added: used by cvdev_start_streaming() to wait for stable sensor frames. */
+	atomic_set(&ccic_dev->observed_eof, 0);
+	init_waitqueue_head(&ccic_dev->frame_wait);
+#endif
 
 	ccic_ctrl = devm_kzalloc(&pdev->dev, sizeof(*ccic_ctrl), GFP_KERNEL);
 	if (!ccic_ctrl) {
@@ -1020,6 +1101,14 @@ static int ccic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "fail to request irq\n");
 		return ret;
 	}
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION)
+	/*
+	 * Added to the vendor probe: the registers are unclocked until the
+	 * first open. ccic_clk_enable() enables the line after the clocks
+	 * are on and disables it again before they are gated.
+	 */
+	disable_irq(ccic_dev->irq);
+#endif
 
 	/* ccic device and ctrl init */
 	ccic_ctrl->ccic_dev = ccic_dev;
@@ -1048,13 +1137,30 @@ static int ccic_probe(struct platform_device *pdev)
 
 	ccic_device_register(ccic_dev);
 
+#if IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION) && \
+	IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_IOMMU)
+	/*
+	 * Original code, replaced by: capture buffers reach DDR through the
+	 * DMMU, which takes CCIC_DMMU_PA_BITS, so map them directly instead of
+	 * bouncing pages above 8GB through swiotlb. The coherent mask stays at
+	 * 33 bits for the page tables: the vendor TTBH write keeps bit 32 only.
+	 */
+	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(CCIC_DMMU_PA_BITS));
+	if (!ret)
+		ret = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(33));
+#else
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(33));
+#endif
 	if (ret) {
 		dev_err(&pdev->dev, "failed to set DMA mask: %d\n", ret);
 		return ret;
 	}
+#if !(IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_V4L2_EXTENSION) && \
+      IS_ENABLED(CONFIG_SPACEMIT_K3_CCIC_IOMMU))
+	/* Leaving bus_dma_limit at 0 lets the wider mask above take effect. */
 	if (!pdev->dev.bus_dma_limit)
 		pdev->dev.bus_dma_limit = DMA_BIT_MASK(33);
+#endif
 	ret = v4l2_device_register(&pdev->dev, &ccic_dev->v4l2_dev);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to register v4l2 dev\n");
