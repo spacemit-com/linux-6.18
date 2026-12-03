@@ -294,25 +294,27 @@ static void dwmac4_dma_rx_chan_op_mode(struct stmmac_priv *priv,
 
 		mtl_rx_op |= MTL_OP_MODE_EHFC;
 
-		/* Set Threshold for Activating Flow Control to min 2 frames,
-		 * i.e. 1500 * 2 = 3000 bytes.
+		/* According to the Synopsys Databook, the RX FIFO needs
+		 * enough free space for two maximum-sized packets plus a
+		 * little more after flow control is triggered, assuming
+		 * no data is read from the RX FIFO during this time.
+		 * This theoretically requires an RFA value of 4 or more.
 		 *
-		 * Set Threshold for Deactivating Flow Control to min 1 frame,
-		 * i.e. 1500 bytes.
+		 * Reserve 4 KiB for RX queues of at least 8 KiB and
+		 * 3 KiB for RX queues in (4 KiB, 8 KiB).
+		 * For 4 KiB queues, reserve less space to accommodate
+		 * at least one maximum-sized frame before triggering flow
+		 * control.
 		 */
-		switch (fifosz) {
-		case 4096:
-			/* This violates the above formula because of FIFO size
-			 * limit therefore overflow may occur in spite of this.
-			 */
+		if (fifosz == 4096) {
 			rfd = 0x03; /* Full-2.5K */
 			rfa = 0x01; /* Full-1.5K */
-			break;
-
-		default:
+		} else if (fifosz > 4096 && fifosz < 8192) {
 			rfd = 0x07; /* Full-4.5K */
 			rfa = 0x04; /* Full-3K */
-			break;
+		} else { /* fifosz >= 8192 */
+			rfd = 0x09; /* Full-5.5K */
+			rfa = 0x06; /* Full-4K */
 		}
 
 		mtl_rx_op = u32_replace_bits(mtl_rx_op, rfd,
