@@ -10,6 +10,7 @@
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regmap.h>
@@ -342,7 +343,22 @@ static int dwc3_generic_runtime_suspend(struct device *dev)
 
 static int dwc3_generic_runtime_resume(struct device *dev)
 {
-	return dwc3_runtime_resume(dev_get_drvdata(dev));
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	int ret;
+
+	ret = dwc3_runtime_resume(dwc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Runtime PM does not propagate resume downward to the xHCI child.
+	 * Request an async resume in host mode so root hub polling is
+	 * re-armed after a wake event without re-entering parent rpm_resume().
+	 */
+	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST && dwc->xhci)
+		pm_request_resume(&dwc->xhci->dev);
+
+	return 0;
 }
 
 static int dwc3_generic_runtime_idle(struct device *dev)
