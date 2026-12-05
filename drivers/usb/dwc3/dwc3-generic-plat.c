@@ -7,6 +7,7 @@
  * Inspired by dwc3-qcom.c and dwc3-of-simple.c
  */
 
+#include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
@@ -340,12 +341,21 @@ static const struct of_device_id dwc3_generic_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dwc3_generic_of_match);
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id dwc3_generic_acpi_match[] = {
+	{ "SPMT000B", 0 },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, dwc3_generic_acpi_match);
+#endif
+
 static struct platform_driver dwc3_generic_driver = {
 	.probe		= dwc3_generic_probe,
 	.remove		= dwc3_generic_remove,
 	.driver		= {
 		.name	= "dwc3-generic-plat",
 		.of_match_table = dwc3_generic_of_match,
+		.acpi_match_table = ACPI_PTR(dwc3_generic_acpi_match),
 		.pm	= pm_ptr(&dwc3_generic_dev_pm_ops),
 	},
 };

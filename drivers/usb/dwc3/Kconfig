@@ -191,7 +191,7 @@ config USB_DWC3_RTK
 
 config USB_DWC3_GENERIC_PLAT
 	tristate "DWC3 Generic Platform Driver"
-	depends on OF && COMMON_CLK
+	depends on (OF || ACPI) && COMMON_CLK
 	default USB_DWC3
 	help
 	  Support USB3 functionality in simple SoC integrations.
