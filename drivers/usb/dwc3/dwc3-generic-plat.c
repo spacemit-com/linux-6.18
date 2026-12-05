@@ -314,6 +314,27 @@ static int dwc3_generic_resume(struct device *dev)
 	return 0;
 }
 
+static void dwc3_generic_complete(struct device *dev)
+{
+	dwc3_pm_complete(dev_get_drvdata(dev));
+}
+
+static int dwc3_generic_prepare(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_generic *dwc3g = to_dwc3_generic(dwc);
+
+	/*
+	 * Runtime suspend leaves the glue clocks and resets untouched, so
+	 * only allow direct-complete when system suspend has nothing more
+	 * to do for them.
+	 */
+	if (dwc3g->num_clocks || dwc3g->reset_on_resume)
+		return 0;
+
+	return dwc3_pm_prepare(dwc);
+}
+
 static int dwc3_generic_runtime_suspend(struct device *dev)
 {
 	return dwc3_runtime_suspend(dev_get_drvdata(dev));
@@ -333,6 +354,8 @@ static const struct dev_pm_ops dwc3_generic_dev_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(dwc3_generic_suspend, dwc3_generic_resume)
 	RUNTIME_PM_OPS(dwc3_generic_runtime_suspend, dwc3_generic_runtime_resume,
 		       dwc3_generic_runtime_idle)
+	.complete = pm_sleep_ptr(dwc3_generic_complete),
+	.prepare = pm_sleep_ptr(dwc3_generic_prepare),
 };
 
 static const struct of_device_id dwc3_generic_of_match[] = {
