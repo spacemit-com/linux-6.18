@@ -122,6 +122,9 @@ static long __restore_v_state(struct pt_regs *regs, void __user *sc_vec)
 	long err;
 	struct __sc_riscv_v_state __user *state = sc_vec;
 	void __user *datap;
+#ifdef CONFIG_SPACEMIT_HMP
+	unsigned long vlenb = current->thread.vstate.vlenb;
+#endif
 
 	/*
 	 * Mark the vstate as clean prior performing the actual copy,
@@ -136,6 +139,18 @@ static long __restore_v_state(struct pt_regs *regs, void __user *sc_vec)
 	if (unlikely(err))
 		return err;
 
+#ifdef CONFIG_SPACEMIT_HMP
+	/*
+	 * The header we just copied in came from the user signal frame, so
+	 * vlenb is user controlled.  It must match the vlenb the kernel saved
+	 * for this task on signal entry, otherwise the frame is corrupt or
+	 * has been tampered with and the copy below would run past the
+	 * riscv_v_vsize sized current->thread.vstate.datap allocation.
+	 */
+	if (current->thread.vstate.vlenb != vlenb || vlenb > riscv_v_vsize / 32)
+		return -EINVAL;
+#endif
+
 	/* Copy the pointer datap itself. */
 	err = __get_user(datap, &state->v_state.datap);
 	if (unlikely(err))
@@ -145,7 +160,7 @@ static long __restore_v_state(struct pt_regs *regs, void __user *sc_vec)
 	 * copy_from_user to prevent information leak.
 	 */
 #ifdef CONFIG_SPACEMIT_HMP
-	return copy_from_user(current->thread.vstate.datap, datap, current->thread.vstate.vlenb * 32);
+	return copy_from_user(current->thread.vstate.datap, datap, vlenb * 32);
 #else
 	return copy_from_user(current->thread.vstate.datap, datap, riscv_v_vsize);
 #endif
