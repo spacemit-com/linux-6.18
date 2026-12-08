@@ -1017,6 +1017,16 @@ int mvx_v4l2_vidioc_streamoff(struct file *file, void *priv, enum v4l2_buf_type 
 	if (ret != 0)
 		return ret;
 
+	/*
+	 * The vb2 queue is set up on the first REQBUFS or CREATE_BUFS. Before
+	 * that it is zeroed, its type does not match and vb2_streamoff() fails
+	 * with -EINVAL. STREAMOFF on a queue that is not streaming must succeed.
+	 */
+	if (!vsession->port[dir].q_set) {
+		mutex_unlock(&vsession->mutex);
+		return 0;
+	}
+
 	ret = vb2_streamoff(&vsession->port[dir].vb2_queue, type);
 	if (ret != 0)
 		MVX_SESSION_WARN(&vsession->session, "v4l2: Failed to stream off. dir=%u.", dir);
