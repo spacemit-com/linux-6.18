@@ -83,9 +83,8 @@ static size_t skip_frame_syncs(const unsigned char *buf, size_t len, size_t *fsy
 static int nexus_rv_pkt_defmt(struct nexus_rv_defmt_buf defmt_bufs[], FILE *nexus, const unsigned char *buf, size_t len)
 {
 	int err;
-	uint8_t flag_bit;
 	unsigned char data = 0;
-	int cur_id = -1, old_id = -1, new_id = -1;
+	int cur_id = -1, new_id = -1;
 
 	/* 16 bytes is output by coresight trace formatter */
 	while (len >= 16) {
@@ -98,7 +97,6 @@ static int nexus_rv_pkt_defmt(struct nexus_rv_defmt_buf defmt_bufs[], FILE *nexu
 		if (fsync_bytes > 0) {
 			if (fsync_count % 4 == 0) {
 				cur_id = -1;
-				old_id = -1;
 				new_id = -1;
 			} else {
 				pr_err("Incorrect FSYNC reset pattern\n");
@@ -109,43 +107,37 @@ static int nexus_rv_pkt_defmt(struct nexus_rv_defmt_buf defmt_bufs[], FILE *nexu
 			continue;
 		}
 
-		flag_bit = 0x1;
-		for (int i = 0; i < 15; i += 2) {
-			if (buf[i] & 0x1) {
-				/* it's id */
-				old_id = new_id;
-				new_id = buf[i] >> 1; /* get new_id */
-				cur_id = (flag_bit & buf[15]) ? old_id : new_id;
-			} else {
-				/* it's data */
-				data = buf[i] | ((flag_bit & buf[15]) ? 0x1 : 0x0);
+		/* Process the first 15 payload bytes; buf[15] holds the flag bits */
+		for (int i = 0; i < 15; i++) {
+			bool is_even = ((i % 2) == 0);
+			uint8_t flag = (buf[15] >> (i / 2)) & 0x1;
+
+			/* Even byte with bit 0 set is a Trace ID; update ID state only */
+			if (is_even && (buf[i] & 0x1)) {
+				new_id = buf[i] >> 1;
+				/* Defer switch if flag is 1; otherwise apply new_id immediately */
+				if (!flag)
+					cur_id = new_id;
+				continue;
 			}
+
+			/* Restore bit 0 from flag for even data bytes; odd bytes are used as-is */
+                        data = is_even ? (buf[i] | flag) : buf[i];
 
 			if (IS_VALID_ID(cur_id)) {
 				struct nexus_rv_defmt_buf *defmt_buf = nexus_rv_get_buf(defmt_bufs, cur_id);
 				if (!defmt_buf)
 					return -ENOMEM;
 
-				/* it's data */
-				if ((buf[i] & 0x1) == 0) {
-					err = nexus_rv_defmt_buf_append(defmt_buf, nexus, data);
-					if (err)
-						return err;
-				}
-
-				/* buf[i+1] is alway data when i != 14 */
-				if (i != 14) {
-					err = nexus_rv_defmt_buf_append(defmt_buf, nexus, buf[i + 1]);
-					if (err)
-						return err;
-				}
+				err = nexus_rv_defmt_buf_append(defmt_buf, nexus, data);
+				if (err)
+					return err;
 			}
 
-			if (cur_id != new_id)
-				cur_id = new_id;
+			/* Complete any deferred ID switch after consuming one data byte */
+                        cur_id = new_id;
+                }
 
-			flag_bit <<= 1;
-		}
 		buf += 16;
 		len -= 16;
 	}
