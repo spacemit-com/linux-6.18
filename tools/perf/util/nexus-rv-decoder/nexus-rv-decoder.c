@@ -194,7 +194,7 @@ static int nexus_rv_pkt_dump(struct nexus_rv_pkt_decoder *decoder, FILE *nexus)
 		mseo = msg_byte & 0x3;
 
 		if (mseo == 0x2) {
-			pr_err(" ERROR: At offset %d: MSEO='10' is not allowed\n",
+			color_fprintf(stdout, color," ERROR: At offset %d: MSEO='10' is not allowed\n",
 				msg_bytes + idle_cnt);
 			find_next_package = true;
 			continue;
@@ -210,7 +210,7 @@ static int nexus_rv_pkt_dump(struct nexus_rv_pkt_decoder *decoder, FILE *nexus)
 			}
 
 			if (mseo != 0x0) {
-				pr_err(" ERROR: At offset %d: Message must start from MSEO='00'\n",
+				color_fprintf(stdout, color," ERROR: At offset %d: Message must start from MSEO='00'\n",
 					      msg_bytes + idle_cnt);
 				find_next_package = true;
 				continue;
@@ -228,7 +228,7 @@ static int nexus_rv_pkt_dump(struct nexus_rv_pkt_decoder *decoder, FILE *nexus)
 			}
 
 			if (fld_def < 0) {
-				pr_err(" ERROR: At offset %d: Message with TCODE=%d is not defined for N-Trace\n",
+				color_fprintf(stdout, color, " ERROR: At offset %d: Message with TCODE=%d is not defined for N-Trace\n",
 					msg_bytes + idle_cnt, mdo);
 				find_next_package = true;
 				continue;
@@ -316,7 +316,7 @@ static int nexus_rv_pkt_dump(struct nexus_rv_pkt_decoder *decoder, FILE *nexus)
 		}
 
 		if (fld_bits > 0) {
-			pr_err(" ERROR: At offset %d: Not enough bits for non-variable field\n",
+			color_fprintf(stdout, color, " ERROR: At offset %d: Not enough bits for non-variable field\n",
 				      msg_bytes + idle_cnt);
 			find_next_package = true;
 			continue;
