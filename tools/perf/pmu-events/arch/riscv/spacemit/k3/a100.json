@@ -115,7 +115,7 @@
     "BriefDescription": "Floating-point divide instructions"
   },
   {
-    "EventName": "A100-csr-access-instructions",
+    "EventName": "A100-CSR-access-instructions",
     "ConfigCode": "0x0100000000000029",
     "BriefDescription": "CSR access instructions"
   },
@@ -295,9 +295,464 @@
     "BriefDescription": "Issued instructions"
   },
   {
+    "EventName": "A100-IF-stalls",
+    "ConfigCode": "0x010000000000004e",
+    "BriefDescription": "IF stage stalls"
+  },
+  {
+    "EventName": "A100-IF-MMU-stalls",
+    "ConfigCode": "0x010000000000004f",
+    "BriefDescription": "IF-MMU interface stalls"
+  },
+  {
+    "EventName": "A100-IF-refill-stalls",
+    "ConfigCode": "0x0100000000000050",
+    "BriefDescription": "IF refill stalls"
+  },
+  {
+    "EventName": "A100-IP-stalls",
+    "ConfigCode": "0x0100000000000051",
+    "BriefDescription": "IP stage stalls"
+  },
+  {
+    "EventName": "A100-IB-stalls",
+    "ConfigCode": "0x0100000000000052",
+    "BriefDescription": "IB stage stalls"
+  },
+  {
+    "EventName": "A100-IB-vsetvl-stalls",
+    "ConfigCode": "0x0100000000000053",
+    "BriefDescription": "IB stalls due to vsetvl"
+  },
+  {
+    "EventName": "A100-IB-pc-fifo-full-stalls",
+    "ConfigCode": "0x0100000000000054",
+    "BriefDescription": "IB stalls due to PC FIFO full"
+  },
+  {
+    "EventName": "A100-IB-mispredict-stalls",
+    "ConfigCode": "0x0100000000000055",
+    "BriefDescription": "IB stalls due to misprediction"
+  },
+  {
+    "EventName": "A100-IB-btb-stalls",
+    "ConfigCode": "0x0100000000000056",
+    "BriefDescription": "IB stalls due to BTB"
+  },
+  {
+    "EventName": "A100-IQ-full",
+    "ConfigCode": "0x0100000000000057",
+    "BriefDescription": "IQ full"
+  },
+  {
+    "EventName": "A100-ID-stalls",
+    "ConfigCode": "0x0100000000000058",
+    "BriefDescription": "ID stage stalls"
+  },
+  {
+    "EventName": "A100-ID-issues",
+    "ConfigCode": "0x0100000000000059",
+    "BriefDescription": "ID stage instruction issues"
+  },
+  {
+    "EventName": "A100-ID-single-issues",
+    "ConfigCode": "0x010000000000005a",
+    "BriefDescription": "ID stage single instruction issues"
+  },
+  {
+    "EventName": "A100-ID-flushes",
+    "ConfigCode": "0x010000000000005b",
+    "BriefDescription": "ID stage flushes"
+  },
+  {
+    "EventName": "A100-ID-vsetvl-stalls",
+    "ConfigCode": "0x010000000000005c",
+    "BriefDescription": "ID stage vsetvl stalls"
+  },
+  {
+    "EventName": "A100-ID-instruction-stalls",
+    "ConfigCode": "0x010000000000005d",
+    "BriefDescription": "ID stage instruction stalls"
+  },
+  {
+    "EventName": "A100-ID-CSR-stalls",
+    "ConfigCode": "0x010000000000005e",
+    "BriefDescription": "ID stage CSR instruction stalls"
+  },
+  {
+    "EventName": "A100-ID-BJU-mispredict-stalls",
+    "ConfigCode": "0x010000000000005f",
+    "BriefDescription": "ID stage BJU misprediction stalls"
+  },
+  {
+    "EventName": "A100-RF-stalls",
+    "ConfigCode": "0x0100000000000060",
+    "BriefDescription": "RF stage stalls"
+  },
+  {
+    "EventName": "A100-RF-issues",
+    "ConfigCode": "0x0100000000000061",
+    "BriefDescription": "RF stage instruction issues"
+  },
+  {
+    "EventName": "A100-RF-single-issues",
+    "ConfigCode": "0x0100000000000062",
+    "BriefDescription": "RF stage single instruction issues"
+  },
+  {
+    "EventName": "A100-RF-WAW",
+    "ConfigCode": "0x0100000000000063",
+    "BriefDescription": "RF stage WAW hazards"
+  },
+  {
+    "EventName": "A100-RF-RAW",
+    "ConfigCode": "0x0100000000000064",
+    "BriefDescription": "RF stage RAW hazards"
+  },
+  {
+    "EventName": "A100-RF-CSR-stalls",
+    "ConfigCode": "0x0100000000000065",
+    "BriefDescription": "RF stage CSR instruction stalls"
+  },
+  {
+    "EventName": "A100-RF-structural-conflicts",
+    "ConfigCode": "0x0100000000000066",
+    "BriefDescription": "RF structural conflicts"
+  },
+  {
+    "EventName": "A100-execution-unit-stalls",
+    "ConfigCode": "0x0100000000000067",
+    "BriefDescription": "Execution unit stalls"
+  },
+  {
+    "EventName": "A100-integer-unit-full",
+    "ConfigCode": "0x0100000000000068",
+    "BriefDescription": "Integer execution unit full"
+  },
+  {
+    "EventName": "A100-integer-unit-control-full",
+    "ConfigCode": "0x0100000000000069",
+    "BriefDescription": "Integer execution unit control full"
+  },
+  {
+    "EventName": "A100-branch-unit-full",
+    "ConfigCode": "0x010000000000006a",
+    "BriefDescription": "Branch execution unit full"
+  },
+  {
+    "EventName": "A100-load-unit-full",
+    "ConfigCode": "0x010000000000006b",
+    "BriefDescription": "Load execution unit full"
+  },
+  {
+    "EventName": "A100-store-unit-full",
+    "ConfigCode": "0x010000000000006c",
+    "BriefDescription": "Store execution unit full"
+  },
+  {
+    "EventName": "A100-CSR-unit-full",
+    "ConfigCode": "0x010000000000006d",
+    "BriefDescription": "CSR execution unit full"
+  },
+  {
+    "EventName": "A100-vector-fp-unit-full",
+    "ConfigCode": "0x010000000000006e",
+    "BriefDescription": "Vector and floating-point execution unit full"
+  },
+  {
+    "EventName": "A100-integer-pipe0-datapath-stalls",
+    "ConfigCode": "0x010000000000006f",
+    "BriefDescription": "Integer pipe0 datapath stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe0-multiply-stalls",
+    "ConfigCode": "0x0100000000000070",
+    "BriefDescription": "Integer pipe0 multiply stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe0-divide-stalls",
+    "ConfigCode": "0x0100000000000071",
+    "BriefDescription": "Integer pipe0 divide stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-datapath-stalls",
+    "ConfigCode": "0x0100000000000072",
+    "BriefDescription": "Integer pipe1 datapath stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-multiply-stalls",
+    "ConfigCode": "0x0100000000000073",
+    "BriefDescription": "Integer pipe1 multiply stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-divide-stalls",
+    "ConfigCode": "0x0100000000000074",
+    "BriefDescription": "Integer pipe1 divide stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe0-uncommitted-stalls",
+    "ConfigCode": "0x0100000000000075",
+    "BriefDescription": "Integer pipe0 uncommitted stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe0-writeback-stalls",
+    "ConfigCode": "0x0100000000000076",
+    "BriefDescription": "Integer pipe0 writeback stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe0-WAW-stalls",
+    "ConfigCode": "0x0100000000000077",
+    "BriefDescription": "Integer pipe0 WAW stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-uncommitted-stalls",
+    "ConfigCode": "0x0100000000000078",
+    "BriefDescription": "Integer pipe1 uncommitted stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-writeback-stalls",
+    "ConfigCode": "0x0100000000000079",
+    "BriefDescription": "Integer pipe1 writeback stalls"
+  },
+  {
+    "EventName": "A100-integer-pipe1-WAW-stalls",
+    "ConfigCode": "0x010000000000007a",
+    "BriefDescription": "Integer pipe1 WAW stalls"
+  },
+  {
+    "EventName": "A100-integer-multiply-writeback-conflicts",
+    "ConfigCode": "0x010000000000007b",
+    "BriefDescription": "Integer multiply writeback conflicts"
+  },
+  {
+    "EventName": "A100-integer-multiply-uncommitted-stalls",
+    "ConfigCode": "0x010000000000007c",
+    "BriefDescription": "Integer multiply uncommitted stalls"
+  },
+  {
+    "EventName": "A100-integer-divide-writeback-conflicts",
+    "ConfigCode": "0x010000000000007d",
+    "BriefDescription": "Integer divide writeback conflicts"
+  },
+  {
+    "EventName": "A100-integer-divide-uncommitted-stalls",
+    "ConfigCode": "0x010000000000007e",
+    "BriefDescription": "Integer divide uncommitted stalls"
+  },
+  {
+    "EventName": "A100-integer-multiply-internal-forward",
+    "ConfigCode": "0x010000000000007f",
+    "BriefDescription": "Integer multiply internal forward"
+  },
+  {
+    "EventName": "A100-integer-divide-buffer-hits",
+    "ConfigCode": "0x0100000000000080",
+    "BriefDescription": "Integer divide buffer hits"
+  },
+  {
+    "EventName": "A100-vector-pipe0-stalls",
+    "ConfigCode": "0x0100000000000081",
+    "BriefDescription": "Vector pipe0 stalls"
+  },
+  {
+    "EventName": "A100-vector-pipe1-stalls",
+    "ConfigCode": "0x0100000000000082",
+    "BriefDescription": "Vector pipe1 stalls"
+  },
+  {
+    "EventName": "A100-vector-pipe0-structural-conflicts",
+    "ConfigCode": "0x0100000000000083",
+    "BriefDescription": "Vector pipe0 structural conflicts"
+  },
+  {
+    "EventName": "A100-vector-pipe0-uncommitted-stalls",
+    "ConfigCode": "0x0100000000000084",
+    "BriefDescription": "Vector pipe0 uncommitted stalls"
+  },
+  {
+    "EventName": "A100-vector-pipe0-VLSU-stalls",
+    "ConfigCode": "0x0100000000000085",
+    "BriefDescription": "Vector pipe0 stalls due to VLSU"
+  },
+  {
+    "EventName": "A100-vector-pipe1-structural-conflicts",
+    "ConfigCode": "0x0100000000000086",
+    "BriefDescription": "Vector pipe1 structural conflicts"
+  },
+  {
+    "EventName": "A100-vector-pipe1-uncommitted-stalls",
+    "ConfigCode": "0x0100000000000087",
+    "BriefDescription": "Vector pipe1 uncommitted stalls"
+  },
+  {
+    "EventName": "A100-vector-pipe1-VLSU-stalls",
+    "ConfigCode": "0x0100000000000088",
+    "BriefDescription": "Vector pipe1 stalls due to VLSU"
+  },
+  {
+    "EventName": "A100-vector-divide-stalls",
+    "ConfigCode": "0x0100000000000089",
+    "BriefDescription": "Vector divide stalls"
+  },
+  {
+    "EventName": "A100-CSR-BJU-stalls",
+    "ConfigCode": "0x010000000000008a",
+    "BriefDescription": "CSR instructions block BJU"
+  },
+  {
+    "EventName": "A100-IB-buffer-BJU-stalls",
+    "ConfigCode": "0x010000000000008b",
+    "BriefDescription": "IB buffer blocks BJU"
+  },
+  {
+    "EventName": "A100-IU-writeback-BJU-stalls",
+    "ConfigCode": "0x010000000000008c",
+    "BriefDescription": "IU writeback blocks BJU"
+  },
+  {
+    "EventName": "A100-BJU-stalls",
+    "ConfigCode": "0x010000000000008d",
+    "BriefDescription": "BJU stalls"
+  },
+  {
+    "EventName": "A100-VIDU-pipe0-VID-stalls",
+    "ConfigCode": "0x010000000000008e",
+    "BriefDescription": "VIDU pipe0 VID stage stalls"
+  },
+  {
+    "EventName": "A100-VIDU-pipe1-VID-stalls",
+    "ConfigCode": "0x010000000000008f",
+    "BriefDescription": "VIDU pipe1 VID stage stalls"
+  },
+  {
+    "EventName": "A100-VIDU-pipe0-VRF-dependency-stalls",
+    "ConfigCode": "0x0100000000000090",
+    "BriefDescription": "VIDU pipe0 VRF dependency stalls"
+  },
+  {
+    "EventName": "A100-VIDU-pipe0-structural-conflicts",
+    "ConfigCode": "0x0100000000000091",
+    "BriefDescription": "VIDU pipe0 structural conflicts"
+  },
+  {
+    "EventName": "A100-VIDU-pipe1-VRF-dependency-stalls",
+    "ConfigCode": "0x0100000000000092",
+    "BriefDescription": "VIDU pipe1 VRF dependency stalls"
+  },
+  {
+    "EventName": "A100-VIDU-pipe1-structural-conflicts",
+    "ConfigCode": "0x0100000000000093",
+    "BriefDescription": "VIDU pipe1 structural conflicts"
+  },
+  {
+    "EventName": "A100-VIDU-executed-instructions",
+    "ConfigCode": "0x0100000000000094",
+    "BriefDescription": "VIDU executed instructions"
+  },
+  {
+    "EventName": "A100-VIDU-pipe0-executed-instructions",
+    "ConfigCode": "0x0100000000000095",
+    "BriefDescription": "VIDU pipe0 executed instructions"
+  },
+  {
+    "EventName": "A100-VIDU-pipe1-executed-instructions",
+    "ConfigCode": "0x0100000000000096",
+    "BriefDescription": "VIDU pipe1 executed instructions"
+  },
+  {
+    "EventName": "A100-VPU-execution-stalls",
+    "ConfigCode": "0x0100000000000097",
+    "BriefDescription": "VPU execution stage stalls"
+  },
+  {
+    "EventName": "A100-retire-unit-flushes",
+    "ConfigCode": "0x0100000000000098",
+    "BriefDescription": "Retire unit flushes"
+  },
+  {
+    "EventName": "A100-IU-only-cannot-flush",
+    "ConfigCode": "0x0100000000000099",
+    "BriefDescription": "IU-only instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-BJU-only-cannot-flush",
+    "ConfigCode": "0x010000000000009a",
+    "BriefDescription": "BJU-only instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-CSR-only-cannot-flush",
+    "ConfigCode": "0x010000000000009b",
+    "BriefDescription": "CSR-only instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-LSU-only-cannot-flush",
+    "ConfigCode": "0x010000000000009c",
+    "BriefDescription": "LSU-only instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-VFPU-only-cannot-flush",
+    "ConfigCode": "0x010000000000009d",
+    "BriefDescription": "VFPU-only instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-IU-cannot-flush",
+    "ConfigCode": "0x010000000000009e",
+    "BriefDescription": "IU instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-BJU-cannot-flush",
+    "ConfigCode": "0x010000000000009f",
+    "BriefDescription": "BJU instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-CSR-cannot-flush",
+    "ConfigCode": "0x01000000000000a0",
+    "BriefDescription": "CSR instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-LSU-cannot-flush",
+    "ConfigCode": "0x01000000000000a1",
+    "BriefDescription": "LSU instruction cannot flush pipeline"
+  },
+  {
+    "EventName": "A100-VFPU-cannot-flush",
+    "ConfigCode": "0x01000000000000a2",
+    "BriefDescription": "VFPU instruction cannot flush pipeline"
+  },
+  {
     "EventName": "A100-L2-TLB-misses",
     "ConfigCode": "0x01000000000000a3",
     "BriefDescription": "L2 TLB misses"
+  },
+  {
+    "EventName": "A100-LSU-fence-stalls",
+    "ConfigCode": "0x01000000000000a4",
+    "BriefDescription": "LSU fence stalls"
+  },
+  {
+    "EventName": "A100-LSU-load-WAW-stalls",
+    "ConfigCode": "0x01000000000000a5",
+    "BriefDescription": "LSU load WAW dependency stalls"
+  },
+  {
+    "EventName": "A100-LSU-load-uncommitted-stalls",
+    "ConfigCode": "0x01000000000000a6",
+    "BriefDescription": "LSU load uncommitted stalls"
+  },
+  {
+    "EventName": "A100-LSU-load-RAW-stalls",
+    "ConfigCode": "0x01000000000000a7",
+    "BriefDescription": "LSU load RAW dependency stalls"
+  },
+  {
+    "EventName": "A100-LSU-store-uncommitted-stalls",
+    "ConfigCode": "0x01000000000000a8",
+    "BriefDescription": "LSU store uncommitted stalls"
+  },
+  {
+    "EventName": "A100-VIDU-RF-stalls",
+    "ConfigCode": "0x01000000000000a9",
+    "BriefDescription": "VIDU RF stage stalls"
   },
   {
     "EventName": "A100-L1D-accesses",
