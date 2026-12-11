@@ -831,6 +831,11 @@ static int spacemit_pinconf_group_set(struct pinctrl_dev *pctldev,
 					     configs, num_configs, &value))
 		return -EINVAL;
 
+	for (i = 0; i < group->grp.npins; i++) {
+		if (!spacemit_get_pin(pctrl, group->grp.pins[i]))
+			return -EINVAL;
+	}
+
 	for (i = 0; i < group->grp.npins; i++)
 		spacemit_pin_set_config(pctrl, group->grp.pins[i], value);
 

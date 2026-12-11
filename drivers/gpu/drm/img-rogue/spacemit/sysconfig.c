@@ -64,18 +64,6 @@ static PVRSRV_DEVICE_CONFIG		gsDevices[1];
 static PHYS_HEAP_FUNCTIONS		gsPhysHeapFuncs;
 static PHYS_HEAP_CONFIG			gsPhysHeapConfig[3];
 
-static PVRSRV_SYS_POWER_STATE
-spacemit_acpi_gpu_domain_power(PVRSRV_DEVICE_NODE *psDeviceNode)
-{
-	struct device *dev = (struct device *)psDeviceNode->psDevConfig->pvOSDevice;
-
-	if (!dev)
-		return PVRSRV_SYS_POWER_STATE_OFF;
-
-	return pm_runtime_active(dev) ? PVRSRV_SYS_POWER_STATE_ON
-				      : PVRSRV_SYS_POWER_STATE_OFF;
-}
-
 #if defined(SUPPORT_LINUX_DVFS) || defined(SUPPORT_PDVFS)
 
 /*
@@ -244,9 +232,6 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 		gsDevices[0].pvOSDevice = NULL;
 		return PVRSRV_ERROR_OUT_OF_MEMORY;
 	}
-
-	if (has_acpi_companion((struct device *)pvOSDevice))
-		gsDevices[0].pfnGpuDomainPower = spacemit_acpi_gpu_domain_power;
 
 #if defined(SUPPORT_LINUX_DVFS) || defined(SUPPORT_PDVFS)
 	/*

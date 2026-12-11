@@ -1069,8 +1069,10 @@ static void h5_btrtl_close(struct h5 *h5)
 		devm_free_irq(dev, h5->host_wake_irq, h5);
 	}
 
-	if (!test_bit(H5_WAKEUP_DISABLE, &h5->flags))
+	if (!test_bit(H5_WAKEUP_DISABLE, &h5->flags)) {
+		pm_runtime_dont_use_autosuspend(dev);
 		pm_runtime_disable(dev);
+	}
 
 	gpiod_set_value_cansleep(h5->device_wake_gpio, 0);
 	gpiod_set_value_cansleep(h5->enable_gpio, 0);

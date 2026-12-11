@@ -571,17 +571,16 @@ static int stmmac_acpi_core_setup(struct device *dev,
 			stmmac_acpi_validate_mcast_bins(
 				dev, plat->multicast_filter_bins);
 
-		plat->has_gmac = 1;
+		plat->core_type = DWMAC_CORE_GMAC;
 		plat->pmt = 1;
 	} else if (stmmac_acpi_core_is(dev, "snps,dwmac-3.40a")) {
-		plat->has_gmac = 1;
+		plat->core_type = DWMAC_CORE_GMAC;
 		plat->enh_desc = 1;
 		plat->tx_coe = 1;
 		plat->bugged_jumbo = 1;
 		plat->pmt = 1;
 	} else if (stmmac_acpi_device_is_gmac4(dev)) {
-		plat->has_gmac4 = 1;
-		plat->has_gmac = 0;
+		plat->core_type = DWMAC_CORE_GMAC4;
 		plat->pmt = 1;
 	} else if (stmmac_acpi_core_is(dev, "snps,dwmac-3.610") ||
 		   stmmac_acpi_core_is(dev, "snps,dwmac-3.710")) {
@@ -589,7 +588,7 @@ static int stmmac_acpi_core_setup(struct device *dev,
 		plat->bugged_jumbo = 1;
 		plat->force_sf_dma_mode = 1;
 	} else if (stmmac_acpi_core_is(dev, "snps,dwxgmac")) {
-		plat->has_xgmac = 1;
+		plat->core_type = DWMAC_CORE_XGMAC;
 		plat->pmt = 1;
 
 		device_property_read_u32(dev, "snps,multicast-filter-bins",
@@ -599,7 +598,7 @@ static int stmmac_acpi_core_setup(struct device *dev,
 				     "missing supported Synopsys compatible string\n");
 	}
 
-	if ((plat->has_gmac4 || plat->has_xgmac) &&
+	if (dwmac_is_xmac(plat->core_type) &&
 	    device_property_read_bool(dev, "snps,tso"))
 		plat->flags |= STMMAC_FLAG_TSO_EN;
 
@@ -872,7 +871,7 @@ static int stmmac_acpi_get_irq(struct platform_device *pdev,
  *
  *   0: MAC interrupt
  *   1: wake interrupt (optional)
- *   2: LPI interrupt (optional)
+ *   2: LPI interrupt (optional) - no longer used, see below
  *   3: safety interrupt (optional)
  *   memory 0: MAC register window
  *
@@ -895,10 +894,12 @@ int spacemit_get_platform_resources_acpi(struct platform_device *pdev,
 		stmmac_res->wol_irq = stmmac_res->irq;
 	}
 
-	stmmac_res->lpi_irq = stmmac_acpi_get_irq(pdev, "eth_lpi", 2, false);
-	if (stmmac_res->lpi_irq == -EPROBE_DEFER)
-		return -EPROBE_DEFER;
-
+	/*
+	 * Index 2 (eth_lpi) is left unused: support for lpi_intr_o was
+	 * removed in commit d8a286503553 ("net: stmmac: remove support for
+	 * lpi_intr_o").  LPI interrupts still arrive through the main
+	 * interrupt path, which is not affected by the receive clock.
+	 */
 	stmmac_res->sfty_irq = stmmac_acpi_get_irq(pdev, "sfty", 3, false);
 	if (stmmac_res->sfty_irq == -EPROBE_DEFER)
 		return -EPROBE_DEFER;

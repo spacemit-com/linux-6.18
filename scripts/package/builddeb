@@ -139,13 +139,19 @@ install_kernel_headers () {
 	pdir=debian/$1
 	version=${1#linux-headers-}
 
-	# Try DEB_HOST_GNU_TYPE-gcc first, fall back to riscv64-unknown-linux-gnu-gcc
-	if command -v "${DEB_HOST_GNU_TYPE}-gcc" >/dev/null 2>&1; then
-		CC="${DEB_HOST_GNU_TYPE}-gcc"
+	# Override $CC only for cross-compiles, to not unnecessarily rebuild
+	# scripts/ including plugins, which may lead to a full kernel rebuild.
+	if [ -n "${CROSS_COMPILE}" ]; then
+		# Try DEB_HOST_GNU_TYPE-gcc first, fall back to riscv64-unknown-linux-gnu-gcc
+		if command -v "${DEB_HOST_GNU_TYPE}-gcc" >/dev/null 2>&1; then
+			CC="${DEB_HOST_GNU_TYPE}-gcc"
+		else
+			CC="riscv64-unknown-linux-gnu-gcc"
+		fi
+		CC="${CC}" "${srctree}/scripts/package/install-extmod-build" "${pdir}/usr/src/linux-headers-${version}"
 	else
-		CC="riscv64-unknown-linux-gnu-gcc"
+		"${srctree}/scripts/package/install-extmod-build" "${pdir}/usr/src/linux-headers-${version}"
 	fi
-	CC="${CC}" "${srctree}/scripts/package/install-extmod-build" "${pdir}/usr/src/linux-headers-${version}"
 
 	mkdir -p $pdir/lib/modules/$version/
 	ln -s /usr/src/linux-headers-$version $pdir/lib/modules/$version/build

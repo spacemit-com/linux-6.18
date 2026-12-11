@@ -11,15 +11,20 @@
 #include <linux/list.h>
 
 struct syscore_ops {
-	struct list_head node;
-	int (*suspend)(void);
-	void (*resume)(void);
-	void (*shutdown)(void);
+	int (*suspend)(void *data);
+	void (*resume)(void *data);
+	void (*shutdown)(void *data);
 };
 
-extern void register_syscore_ops(struct syscore_ops *ops);
-extern void register_syscore_ops_first(struct syscore_ops *ops);
-extern void unregister_syscore_ops(struct syscore_ops *ops);
+struct syscore {
+	struct list_head node;
+	const struct syscore_ops *ops;
+	void *data;
+};
+
+extern void register_syscore(struct syscore *syscore);
+extern void register_syscore_first(struct syscore *syscore);
+extern void unregister_syscore(struct syscore *syscore);
 #ifdef CONFIG_PM_SLEEP
 extern int syscore_suspend(void);
 extern void syscore_resume(void);
