@@ -181,6 +181,25 @@ static void dwc3_generic_reset_control_assert(void *data)
 	reset_control_assert(data);
 }
 
+static void dwc3_generic_pre_set_role(struct dwc3 *dwc, enum usb_role role)
+{
+	if (role == USB_ROLE_HOST)
+		/*
+		 * For xhci host, disable dwc3 core autosuspend. During the
+		 * autosuspend delay (5s), xhci host RUN_STOP is already
+		 * cleared while wakeup is not enabled yet, so a device
+		 * inserted in this window is neither reported by xhci nor
+		 * able to wake up the controller.
+		 */
+		pm_runtime_dont_use_autosuspend(dwc->dev);
+	else
+		pm_runtime_use_autosuspend(dwc->dev);
+}
+
+static const struct dwc3_glue_ops dwc3_generic_glue_ops = {
+	.pre_set_role = dwc3_generic_pre_set_role,
+};
+
 static int dwc3_generic_probe(struct platform_device *pdev)
 {
 	struct dwc3_probe_data probe_data = {};
@@ -238,12 +257,22 @@ static int dwc3_generic_probe(struct platform_device *pdev)
 #endif
 
 	dwc3g->dwc.dev = dev;
+	dwc3g->dwc.glue_ops = &dwc3_generic_glue_ops;
 	probe_data.dwc = &dwc3g->dwc;
 	probe_data.res = res;
 	probe_data.ignore_clocks_and_resets = true;
 	ret = dwc3_core_probe(&probe_data);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+
+	/*
+	 * The initial role set by dwc3_setup_role_switch() is not passed to
+	 * pre_set_role(), so cover a usb-role-switch default host role here.
+	 */
+	if (dwc3g->dwc.dr_mode == USB_DR_MODE_HOST ||
+	    (dwc3g->dwc.dr_mode == USB_DR_MODE_OTG &&
+	     dwc3g->dwc.role_switch_default_mode == USB_DR_MODE_HOST))
+		pm_runtime_dont_use_autosuspend(dev);
 
 	device_enable_async_suspend(dev);
 
