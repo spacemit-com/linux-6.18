@@ -50,11 +50,17 @@ static void local_flush_tlb_range_threshold_asid(unsigned long start,
 
 	if (has_svinval()) {
 		local_sfence_w_inval();
+		if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+			local_sfence_w_inval();
 		for (i = 0; i < nr_ptes_in_range; ++i) {
 			local_sinval_vma(start, asid);
+			if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+				local_sinval_vma(start, asid);
 			start += stride;
 		}
 		local_sfence_inval_ir();
+		if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+			local_sfence_inval_ir();
 		return;
 	}
 
