@@ -273,7 +273,7 @@ static const struct file_operations req_fops = {
 	.mmap		= dma_list_mmap,
 };
 
-void start_transfer() {
+void start_transfer(void) {
 	struct aidma_req *req;
 	struct dma_transfer_param *param;
 	struct ai_pack_param *params;
