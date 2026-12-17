@@ -182,6 +182,15 @@ struct riscv_pmu_event_info {
 #define RISCV_PMU_RAW_EVENT_V2_IDX 0x30000
 #define RISCV_PLAT_FW_EVENT	0xFFFF
 
+/*
+ * CPU type tag carried in the upper bits of a raw event's config/data.
+ * The tag equals the index of the per-hart-type event map (the order of
+ * "riscv,pmu" nodes in the device tree), allowing firmware to reject a raw
+ * encoding that does not belong to the hart type of the current hart.
+ */
+#define SBI_PMU_RAW_CPUTYPE_SHIFT 56
+#define SBI_PMU_RAW_CPUTYPE_MASK GENMASK_ULL(59, 56)
+
 /** General pmu event codes specified in SBI PMU extension */
 enum sbi_pmu_hw_generic_events_t {
 	SBI_PMU_HW_NO_EVENT			= 0,

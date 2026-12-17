@@ -556,6 +556,22 @@ static int spacemit_reset_update(struct reset_controller_dev *rcdev,
 	u32 val;
 
 	controller = container_of(rcdev, struct ccu_reset_controller, rcdev);
+
+#ifdef CONFIG_SOC_SPACEMIT_K3
+	if (controller->data == &k3_apmu_reset_data && id == RESET_APMU_GPU) {
+		unsigned int power_ctrl;
+		int ret;
+
+		ret = regmap_read(controller->regmap, APMU_GPU_PWR_CTRL, &power_ctrl);
+		if (ret)
+			return ret;
+
+		/* The hardware sequencer controls GPU reset in hardware mode. */
+		if (power_ctrl & GPU_PWR_CTRL_HW_MODE)
+			return 0;
+	}
+#endif
+
 	data = &controller->data->reset_data[id];
 	mask = data->assert_mask | data->deassert_mask;
 	val = assert ? data->assert_mask : data->deassert_mask;

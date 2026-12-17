@@ -444,11 +444,15 @@ static ssize_t dwc3_mode_write(struct file *file,
 	if (dwc->dr_mode != USB_DR_MODE_OTG)
 		return count;
 
-	if (!strncmp(buf, "host", 4))
+	if (!strncmp(buf, "host", 4)) {
 		mode = DWC3_GCTL_PRTCAP_HOST;
+		dwc3_pre_set_role(dwc, USB_ROLE_HOST);
+	}
 
-	if (!strncmp(buf, "device", 6))
+	if (!strncmp(buf, "device", 6)) {
 		mode = DWC3_GCTL_PRTCAP_DEVICE;
+		dwc3_pre_set_role(dwc, USB_ROLE_DEVICE);
+	}
 
 	if (!strncmp(buf, "otg", 3))
 		mode = DWC3_GCTL_PRTCAP_OTG;

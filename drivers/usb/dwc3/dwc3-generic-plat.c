@@ -7,8 +7,10 @@
  * Inspired by dwc3-qcom.c and dwc3-of-simple.c
  */
 
+#include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regmap.h>
@@ -179,6 +181,25 @@ static void dwc3_generic_reset_control_assert(void *data)
 	reset_control_assert(data);
 }
 
+static void dwc3_generic_pre_set_role(struct dwc3 *dwc, enum usb_role role)
+{
+	if (role == USB_ROLE_HOST)
+		/*
+		 * For xhci host, disable dwc3 core autosuspend. During the
+		 * autosuspend delay (5s), xhci host RUN_STOP is already
+		 * cleared while wakeup is not enabled yet, so a device
+		 * inserted in this window is neither reported by xhci nor
+		 * able to wake up the controller.
+		 */
+		pm_runtime_dont_use_autosuspend(dwc->dev);
+	else
+		pm_runtime_use_autosuspend(dwc->dev);
+}
+
+static const struct dwc3_glue_ops dwc3_generic_glue_ops = {
+	.pre_set_role = dwc3_generic_pre_set_role,
+};
+
 static int dwc3_generic_probe(struct platform_device *pdev)
 {
 	struct dwc3_probe_data probe_data = {};
@@ -236,12 +257,22 @@ static int dwc3_generic_probe(struct platform_device *pdev)
 #endif
 
 	dwc3g->dwc.dev = dev;
+	dwc3g->dwc.glue_ops = &dwc3_generic_glue_ops;
 	probe_data.dwc = &dwc3g->dwc;
 	probe_data.res = res;
 	probe_data.ignore_clocks_and_resets = true;
 	ret = dwc3_core_probe(&probe_data);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+
+	/*
+	 * The initial role set by dwc3_setup_role_switch() is not passed to
+	 * pre_set_role(), so cover a usb-role-switch default host role here.
+	 */
+	if (dwc3g->dwc.dr_mode == USB_DR_MODE_HOST ||
+	    (dwc3g->dwc.dr_mode == USB_DR_MODE_OTG &&
+	     dwc3g->dwc.role_switch_default_mode == USB_DR_MODE_HOST))
+		pm_runtime_dont_use_autosuspend(dev);
 
 	device_enable_async_suspend(dev);
 
@@ -313,6 +344,27 @@ static int dwc3_generic_resume(struct device *dev)
 	return 0;
 }
 
+static void dwc3_generic_complete(struct device *dev)
+{
+	dwc3_pm_complete(dev_get_drvdata(dev));
+}
+
+static int dwc3_generic_prepare(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_generic *dwc3g = to_dwc3_generic(dwc);
+
+	/*
+	 * Runtime suspend leaves the glue clocks and resets untouched, so
+	 * only allow direct-complete when system suspend has nothing more
+	 * to do for them.
+	 */
+	if (dwc3g->num_clocks || dwc3g->reset_on_resume)
+		return 0;
+
+	return dwc3_pm_prepare(dwc);
+}
+
 static int dwc3_generic_runtime_suspend(struct device *dev)
 {
 	return dwc3_runtime_suspend(dev_get_drvdata(dev));
@@ -320,7 +372,22 @@ static int dwc3_generic_runtime_suspend(struct device *dev)
 
 static int dwc3_generic_runtime_resume(struct device *dev)
 {
-	return dwc3_runtime_resume(dev_get_drvdata(dev));
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	int ret;
+
+	ret = dwc3_runtime_resume(dwc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Runtime PM does not propagate resume downward to the xHCI child.
+	 * Request an async resume in host mode so root hub polling is
+	 * re-armed after a wake event without re-entering parent rpm_resume().
+	 */
+	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST && dwc->xhci)
+		pm_request_resume(&dwc->xhci->dev);
+
+	return 0;
 }
 
 static int dwc3_generic_runtime_idle(struct device *dev)
@@ -332,6 +399,8 @@ static const struct dev_pm_ops dwc3_generic_dev_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(dwc3_generic_suspend, dwc3_generic_resume)
 	RUNTIME_PM_OPS(dwc3_generic_runtime_suspend, dwc3_generic_runtime_resume,
 		       dwc3_generic_runtime_idle)
+	.complete = pm_sleep_ptr(dwc3_generic_complete),
+	.prepare = pm_sleep_ptr(dwc3_generic_prepare),
 };
 
 static const struct of_device_id dwc3_generic_of_match[] = {
@@ -340,12 +409,21 @@ static const struct of_device_id dwc3_generic_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dwc3_generic_of_match);
 
+#ifdef CONFIG_ACPI
+static const struct acpi_device_id dwc3_generic_acpi_match[] = {
+	{ "SPMT000B", 0 },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(acpi, dwc3_generic_acpi_match);
+#endif
+
 static struct platform_driver dwc3_generic_driver = {
 	.probe		= dwc3_generic_probe,
 	.remove		= dwc3_generic_remove,
 	.driver		= {
 		.name	= "dwc3-generic-plat",
 		.of_match_table = dwc3_generic_of_match,
+		.acpi_match_table = ACPI_PTR(dwc3_generic_acpi_match),
 		.pm	= pm_ptr(&dwc3_generic_dev_pm_ops),
 	},
 };

@@ -60,6 +60,7 @@ asm volatile(ALTERNATIVE(						\
 #define PERF_EVENT_FLAG_LEGACY		BIT(SYSCTL_LEGACY)
 
 PMU_FORMAT_ATTR(event, "config:0-55");
+PMU_FORMAT_ATTR(cputype, "config:56-59");
 PMU_FORMAT_ATTR(firmware, "config:62-63");
 
 static bool sbi_v2_available;
@@ -70,6 +71,7 @@ static DEFINE_STATIC_KEY_FALSE(sbi_pmu_snapshot_available);
 
 static struct attribute *riscv_arch_formats_attr[] = {
 	&format_attr_event.attr,
+	&format_attr_cputype.attr,
 	&format_attr_firmware.attr,
 	NULL,
 };
@@ -401,12 +403,21 @@ static void pmu_sbi_check_std_events(struct work_struct *work)
 {
 	int ret;
 
-	if (sbi_v3_available) {
-		ret = pmu_sbi_check_event_info();
-		if (ret)
-			pr_err("pmu_sbi_check_event_info failed with error %d\n", ret);
+        /*
+         * TODO: Enable this block and remove the direct call
+         * below once SBI version is updated to v3.0.
+         *
+	 * if (sbi_v3_available) {
+	 * 	ret = pmu_sbi_check_event_info();
+	 * 	if (ret)
+	 * 		pr_err("pmu_sbi_check_event_info failed with error %d\n", ret);
+	 * 	return;
+	 * }
+	 */
+
+	ret = pmu_sbi_check_event_info();
+	if (!ret)
 		return;
-	}
 
 	for (int i = 0; i < ARRAY_SIZE(pmu_hw_event_map); i++)
 		pmu_sbi_check_event(&pmu_hw_event_map[i]);
@@ -462,16 +473,16 @@ int riscv_pmu_get_event_info(u32 type, u64 config, u64 *econfig)
 		switch (config >> 62) {
 		case 0:
 			if (sbi_v3_available) {
-			/* Return error any bits [56-63] is set  as it is not allowed by the spec */
-				if (!(config & ~RISCV_PMU_RAW_EVENT_V2_MASK)) {
+			/* Only the raw value and CPU type tag are allowed */
+				if (!(config & ~(RISCV_PMU_RAW_EVENT_V2_MASK | SBI_PMU_RAW_CPUTYPE_MASK))) {
 					if (econfig)
-						*econfig = config & RISCV_PMU_RAW_EVENT_V2_MASK;
+						*econfig = config & (RISCV_PMU_RAW_EVENT_V2_MASK | SBI_PMU_RAW_CPUTYPE_MASK);
 					ret = RISCV_PMU_RAW_EVENT_V2_IDX;
 				}
-			/* Return error any bits [48-63] is set  as it is not allowed by the spec */
-			} else if (!(config & ~RISCV_PMU_RAW_EVENT_MASK)) {
+			/* Only the raw value and CPU type tag are allowed */
+			} else if (!(config & ~(RISCV_PMU_RAW_EVENT_MASK | SBI_PMU_RAW_CPUTYPE_MASK))) {
 				if (econfig)
-					*econfig = config & RISCV_PMU_RAW_EVENT_MASK;
+					*econfig = config & (RISCV_PMU_RAW_EVENT_MASK | SBI_PMU_RAW_CPUTYPE_MASK);
 				ret = RISCV_PMU_RAW_EVENT_IDX;
 			}
 			break;

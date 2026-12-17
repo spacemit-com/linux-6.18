@@ -160,6 +160,8 @@ to_spacemit_ccu_adev(struct auxiliary_device *adev)
 #define APMU_VPU_CLK_RES_CTRL		0x0a4
 #define APMU_DTC_CLK_RES_CTRL		0x0ac
 #define APMU_GPU_CLK_RES_CTRL		0x0cc
+#define APMU_GPU_PWR_CTRL		0x0d0
+#define GPU_PWR_CTRL_HW_MODE		BIT(4)
 #define APMU_SDH2_CLK_RES_CTRL		0x0e0
 #define APMU_PMUA_MC_CTRL		0x0e8
 #define APMU_PMU_CC2_AP			0x100

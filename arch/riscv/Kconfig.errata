@@ -162,4 +162,12 @@ config RISCV_ERRATA_SPACEMIT_VSTORE
 	  Build the K3-safe variants of the vector helpers.  Say "N" to use
 	  the generic upstream implementations instead.
 
+config RISCV_ERRATA_SPACEMIT_TLB
+	bool "Apply SpacemiT K3 TLB invalidation workaround"
+	depends on SOC_SPACEMIT_K3
+	default y
+	help
+	  The X100 cores can leave a stale translation behind after a TLB
+	  invalidation, so issue every invalidation instruction twice.
+
 endmenu # "CPU errata selection"

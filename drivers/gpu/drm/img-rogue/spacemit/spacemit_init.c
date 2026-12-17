@@ -27,38 +27,40 @@
 #include <linux/clk-provider.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_opp.h>
+#include <linux/reset.h>
 #include "rgxdevice.h"
-
-static struct st_context *g_platform = NULL;
 
 #if defined(SUPPORT_LINUX_DVFS) && !defined(NO_HARDWARE)
 void stSetFrequency(IMG_HANDLE hSysData, IMG_UINT32 ui32Frequency)
 {
+	struct st_context *platform = hSysData;
 	int ret = 0;
 
-	if (NULL == g_platform)
+	if (!platform)
 		panic("oops");
 
-	if (!g_platform->gpu_clk || g_platform->firmware_managed) {
+	if (!platform->gpu_clk || platform->firmware_managed) {
 		PVR_DPF((PVR_DBG_VERBOSE,
 			 "gpu clock frequency request ignored: no clk handle"));
 		return;
 	}
 
-	mutex_lock(&g_platform->set_power_state);
-	if (g_platform->bEnablePd)
-		ret = clk_set_rate(g_platform->gpu_clk, ui32Frequency);
-	mutex_unlock(&g_platform->set_power_state);
-	PVR_DPF((PVR_DBG_VERBOSE, "gpu clock change frequency: %d", ui32Frequency));
-	if (ret) {
+	mutex_lock(&platform->set_power_state);
+	if (platform->bEnablePd)
+		ret = clk_set_rate(platform->gpu_clk, ui32Frequency);
+	if (!ret)
+		platform->gpu_rate = ui32Frequency;
+	mutex_unlock(&platform->set_power_state);
+	PVR_DPF((PVR_DBG_VERBOSE, "gpu target frequency: %d", ui32Frequency));
+	if (ret)
 		PVR_DPF((PVR_DBG_ERROR, "failed to set gpu clock rate: %d", ret));
-		return;
-	}
 }
 
 void stSetVoltage(IMG_HANDLE hSysData, IMG_UINT32 ui32Volt)
 {
-	if (NULL == g_platform)
+	struct st_context *platform = hSysData;
+
+	if (!platform)
 		panic("oops");
 	PVR_DPF((PVR_DBG_VERBOSE, "entry %s", __func__));
 }
@@ -205,27 +207,32 @@ int spacemit_power_model_simple_init(struct device *dev)
 	return 0;
 }
 #endif
-static void RgxEnableClock(struct st_context *platform)
+static int RgxEnableClock(struct st_context *platform)
 {
+	int ret;
+
 	if (platform->firmware_managed) {
 		platform->gpu_active = IMG_TRUE;
 		PVR_DPF((PVR_DBG_VERBOSE, "gpu clock firmware-managed"));
-		return;
+		return 0;
 	}
 
-	if (!platform->gpu_clk)
-	{
+	if (!platform->gpu_clk) {
 		PVR_DPF((PVR_DBG_ERROR, "%s: gpu_clk is null", __func__));
-		return;
+		return -ENODEV;
 	}
 
 	if (!platform->gpu_active) {
-		clk_prepare_enable(platform->gpu_clk);
+		ret = clk_prepare_enable(platform->gpu_clk);
+		if (ret)
+			return ret;
 		platform->gpu_active = IMG_TRUE;
 		PVR_DPF((PVR_DBG_VERBOSE, "gpu clock on gpu_active:%d", platform->gpu_active));
 	} else {
 		PVR_DPF((PVR_DBG_VERBOSE, "gpu clock already on!"));
 	}
+
+	return 0;
 }
 
 static void RgxDisableClock(struct st_context *platform)
@@ -284,21 +291,64 @@ static void RgxDisablePower(struct st_context *platform)
 	}
 }
 
-int RgxResume(struct st_context *platform)
+static void RgxSuspend(struct st_context *platform)
 {
-	PVR_DPF((PVR_DBG_VERBOSE, "%s", __func__));
-	if (RgxEnablePower(platform))
-		return -EIO;
-	RgxEnableClock(platform);
+	struct device *dev = platform->dev_config->pvOSDevice;
+	int ret;
 
-	return 0;
-}
-
-void RgxSuspend(struct st_context *platform)
-{
 	PVR_DPF((PVR_DBG_VERBOSE, "%s", __func__));
+	if (!platform->bEnablePd)
+		return;
+
+	ret = reset_control_assert(platform->gpu_reset);
+	if (ret)
+		dev_err(dev, "failed to assert GPU reset: %d\n", ret);
+
 	RgxDisableClock(platform);
 	RgxDisablePower(platform);
+}
+
+static int RgxResume(struct st_context *platform)
+{
+	struct device *dev = (struct device *)platform->dev_config->pvOSDevice;
+	int ret;
+
+	PVR_DPF((PVR_DBG_VERBOSE, "%s", __func__));
+	ret = RgxEnablePower(platform);
+	if (ret)
+		return ret;
+
+	ret = RgxEnableClock(platform);
+	if (ret) {
+		dev_err(dev, "failed to enable GPU clock: %d\n", ret);
+		goto disable_power;
+	}
+
+	/* Power-on must provide a safe clock rate for reset release. */
+	ret = reset_control_deassert(platform->gpu_reset);
+	if (ret) {
+		dev_err(dev, "failed to release GPU reset: %d\n", ret);
+		goto suspend;
+	}
+
+	if (platform->gpu_clk) {
+		ret = clk_set_rate(platform->gpu_clk, platform->gpu_rate);
+		if (ret) {
+			dev_err(dev, "failed to restore GPU clock rate %lu: %d\n",
+				platform->gpu_rate, ret);
+			goto suspend;
+		}
+	}
+
+	return 0;
+
+suspend:
+	RgxSuspend(platform);
+	return ret;
+
+disable_power:
+	RgxDisablePower(platform);
+	return ret;
 }
 
 PVRSRV_ERROR STPrePowerState(IMG_HANDLE hSysData,
@@ -344,7 +394,9 @@ void RgxStUnInit(struct st_context *platform)
 {
 	struct device *dev = (struct device *)platform->dev_config->pvOSDevice;
 
+	mutex_lock(&platform->set_power_state);
 	RgxSuspend(platform);
+	mutex_unlock(&platform->set_power_state);
 
 #if defined(CONFIG_POWERVR_THERMAL) && defined(SUPPORT_LINUX_DVFS)
 	/* Unregister thermal zone if it was registered */
@@ -367,15 +419,13 @@ struct st_context *RgxStInit(PVRSRV_DEVICE_CONFIG* psDevConfig)
 {
 	struct device *dev = (struct device *)psDevConfig->pvOSDevice;
 	struct st_context *platform;
-	RGX_DATA* psRGXData = (RGX_DATA*)psDevConfig->hDevData;
 	const IMG_BOOL bHasACPI = has_acpi_companion(dev);
+	int ret;
 
 	platform = devm_kzalloc(dev, sizeof(struct st_context), GFP_KERNEL);
-	if (NULL == platform) {
-		PVR_DPF((PVR_DBG_ERROR, "%s: Failed to kzalloc rk_context", __func__));
-		return NULL;
-	}
-	g_platform = platform;
+	if (!platform)
+		return ERR_PTR(-ENOMEM);
+
 	if (!dev->dma_mask)
 		dev->dma_mask = &dev->coherent_dma_mask;
 
@@ -383,35 +433,33 @@ struct st_context *RgxStInit(PVRSRV_DEVICE_CONFIG* psDevConfig)
 	platform->gpu_active = IMG_FALSE;
 	platform->bEnablePd = IMG_FALSE;
 	platform->firmware_managed = IMG_FALSE;
-
-	pm_runtime_set_active(dev);
-	pm_runtime_enable(dev);
+	platform->gpu_rate = RGX_ST_CORE_CLOCK_SPEED;
 
 	if (bHasACPI) {
 		platform->gpu_clk = NULL;
 		platform->firmware_managed = IMG_TRUE;
 	} else if (dev->of_node) {
 		platform->gpu_clk = devm_clk_get(dev, "clk_rgx");
-		if (IS_ERR_OR_NULL(platform->gpu_clk)) {
-			PVR_DPF((PVR_DBG_ERROR, "%s: Failed to find gpu clk source", __func__));
-			goto fail;
-		}
+		if (IS_ERR(platform->gpu_clk))
+			return ERR_PTR(dev_err_probe(dev, PTR_ERR(platform->gpu_clk),
+						     "failed to get GPU clock\n"));
+		if (!platform->gpu_clk)
+			return ERR_PTR(-ENODEV);
 
-		clk_set_rate(platform->gpu_clk, RGX_ST_CORE_CLOCK_SPEED);
-		if (psRGXData && psRGXData->psRGXTimingInfo) {
-			psRGXData->psRGXTimingInfo->ui32CoreClockSpeed =
-				clk_get_rate(platform->gpu_clk);
-		}
+		platform->gpu_reset = devm_reset_control_get_optional_exclusive(dev, NULL);
+		if (IS_ERR(platform->gpu_reset))
+			return ERR_PTR(dev_err_probe(dev, PTR_ERR(platform->gpu_reset),
+						     "failed to get GPU reset\n"));
 	} else {
 		platform->gpu_clk = NULL;
 	}
 
-	if (!platform->gpu_clk && psRGXData && psRGXData->psRGXTimingInfo) {
-		psRGXData->psRGXTimingInfo->ui32CoreClockSpeed =
-			RGX_ST_CORE_CLOCK_SPEED;
-	}
-
 	mutex_init(&platform->set_power_state);
+
+	ret = pm_runtime_set_active(dev);
+	if (ret)
+		return ERR_PTR(dev_err_probe(dev, ret, "failed to set GPU runtime PM active\n"));
+	pm_runtime_enable(dev);
 
 #if defined(CONFIG_POWERVR_THERMAL) && defined(SUPPORT_LINUX_DVFS)
 	/* Initialize power model for thermal cooling */
@@ -426,8 +474,4 @@ struct st_context *RgxStInit(PVRSRV_DEVICE_CONFIG* psDevConfig)
 #endif
 
 	return platform;
-
-fail:
-	devm_kfree(dev, platform);
-	return NULL;
 }

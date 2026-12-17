@@ -134,6 +134,7 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 	int iIrq;
 	struct resource *psDevMemRes = NULL;
 	struct platform_device *psDev;
+	struct st_context *platform;
 
 	psDev = to_platform_device((struct device *)pvOSDevice);
 
@@ -191,6 +192,11 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 	}
 
 	iIrq = platform_get_irq(psDev, 0);
+	if (iIrq == -EPROBE_DEFER)
+	{
+		gsDevices[0].pvOSDevice = NULL;
+		return PVRSRV_ERROR_PROBE_DEFER;
+	}
 	if (iIrq >= 0)
 	{
 		gsDevices[0].ui32IRQ  = (IMG_UINT32) iIrq;
@@ -225,13 +231,21 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
 	/* device error notify callback function */
 	gsDevices[0].pfnSysDevErrorNotify = NULL;
 
-	/* TODO: ST Init */
-	gsDevices[0].hSysData = (IMG_HANDLE)RgxStInit(&gsDevices[0]);
-	if (!gsDevices[0].hSysData)
+	platform = RgxStInit(&gsDevices[0]);
+	if (IS_ERR(platform))
 	{
 		gsDevices[0].pvOSDevice = NULL;
-		return PVRSRV_ERROR_OUT_OF_MEMORY;
+		switch (PTR_ERR(platform))
+		{
+		case -EPROBE_DEFER:
+			return PVRSRV_ERROR_PROBE_DEFER;
+		case -ENOMEM:
+			return PVRSRV_ERROR_OUT_OF_MEMORY;
+		default:
+			return PVRSRV_ERROR_INVALID_DEVICE;
+		}
 	}
+	gsDevices[0].hSysData = platform;
 
 #if defined(SUPPORT_LINUX_DVFS) || defined(SUPPORT_PDVFS)
 	/*

@@ -7,6 +7,7 @@
 #ifndef _ASM_RISCV_TLBFLUSH_H
 #define _ASM_RISCV_TLBFLUSH_H
 
+#include <linux/kconfig.h>
 #include <linux/mm_types.h>
 #include <asm/smp.h>
 #include <asm/errata_list.h>
@@ -15,32 +16,46 @@
 #define FLUSH_TLB_NO_ASID       ((unsigned long)-1)
 
 #ifdef CONFIG_MMU
+/*
+ * X100 can leave a stale translation behind after an invalidation, so
+ * every invalidation instruction is issued twice on that SoC.
+ */
 static inline void local_flush_tlb_all(void)
 {
 	__asm__ __volatile__ ("sfence.vma" : : : "memory");
+	if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+		__asm__ __volatile__ ("sfence.vma" : : : "memory");
 }
 
 static inline void local_flush_tlb_all_asid(unsigned long asid)
 {
-	if (asid != FLUSH_TLB_NO_ASID)
+	if (asid != FLUSH_TLB_NO_ASID) {
 		ALT_SFENCE_VMA_ASID(asid);
-	else
+		if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+			ALT_SFENCE_VMA_ASID(asid);
+	} else {
 		local_flush_tlb_all();
+	}
 }
 
 /* Flush one page from local TLB */
 static inline void local_flush_tlb_page(unsigned long addr)
 {
 	ALT_SFENCE_VMA_ADDR(addr);
+	if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+		ALT_SFENCE_VMA_ADDR(addr);
 }
 
 static inline void local_flush_tlb_page_asid(unsigned long addr,
 					     unsigned long asid)
 {
-	if (asid != FLUSH_TLB_NO_ASID)
+	if (asid != FLUSH_TLB_NO_ASID) {
 		ALT_SFENCE_VMA_ADDR_ASID(addr, asid);
-	else
+		if (IS_ENABLED(CONFIG_RISCV_ERRATA_SPACEMIT_TLB))
+			ALT_SFENCE_VMA_ADDR_ASID(addr, asid);
+	} else {
 		local_flush_tlb_page(addr);
+	}
 }
 
 void flush_tlb_all(void);
