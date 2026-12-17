@@ -78,8 +78,14 @@
 	/*
 	 * A sfence.vma is required here. Even if we had Svvptc, there's no
 	 * guarantee that after returning we wouldn't just fault again.
+	 *
+	 * X100 can leave a stale translation behind after a single
+	 * sfence.vma, so issue it twice on that SoC.
 	 */
 	sfence.vma
+#ifdef CONFIG_RISCV_ERRATA_SPACEMIT_TLB
+	sfence.vma
+#endif
 
 	REG_L	a0, TASK_TI_A0(tp)
 	REG_L	a1, TASK_TI_A1(tp)
